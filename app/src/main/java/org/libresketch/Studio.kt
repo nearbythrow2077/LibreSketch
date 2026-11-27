@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package org.libresketch
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+
+internal enum class Appearance { System, Light, Dark }
+
+internal class Studio(app: Application) : AndroidViewModel(app) {
+    private val store = ProjectStore(app)
+    private val preferences = app.getSharedPreferences("studio", 0)
+    private val main = Handler(Looper.getMainLooper())
+    private val undo = ArrayDeque<Drawing>()
+    private val redo = ArrayDeque<Drawing>()
+    private var pendingSave: Drawing? = null
+    private var returnToGallery = false
+
+    var projects by mutableStateOf(emptyList<ProjectSummary>())
+        private set
+    var document by mutableStateOf<Drawing?>(null)
+        private set
+    var brush by mutableStateOf(Brush())
+    var activeLayer by mutableStateOf("")
+        private set
+    var appearance by mutableStateOf(Appearance.entries.firstOrNull {
+        it.name == preferences.getString("appearance", null)
+    } ?: Appearance.System)
+        private set
+    var message by mutableStateOf<String?>(null)
+    var busy by mutableStateOf(true)
+        private set
+    var saving by mutableStateOf(false)
+        private set
+    var saveFailed by mutableStateOf(false)
+        private set
+
+    val canUndo: Boolean get() = undo.isNotEmpty()
+    val canRedo: Boolean get() = redo.isNotEmpty()
+
+    init {
+        refresh()
+    }
+
+    fun theme(value: Appearance) {
+        appearance = value
+        preferences.edit().putString("appearance", value.name).apply()
+    }
+
+    fun create(title: String, width: Int, height: Int, paper: Int) {
+        if (busy || document != null) return
+        val drawing = Drawing(title = title, width = width, height = height, paper = paper)
+        show(drawing)
+        save(drawing)
+    }
+
+    fun open(id: String) {
+        if (busy || document != null) return
+        busy = true
+        runIo({ store.load(id) }) { result ->
+            busy = false
+            result.onSuccess(::show).onFailure { message = "Couldn’t open this drawing." }
+        }
+    }
+
+    fun back() {
+        if (saving || saveFailed) {
+            returnToGallery = true
+            if (saveFailed) retrySave()
+        } else {
+            close()
+        }
+    }
+
+    fun retrySave() {
+        document?.let(::save)
+    }
+
+    fun delete(project: ProjectSummary) {
+        if (busy) return
+        busy = true
+        runIo({ store.delete(project.id); store.list() }) { result ->
+            busy = false
+            result.onSuccess { projects = it }.onFailure { message = "Couldn’t delete this drawing." }
+        }
+    }
+
+    fun thumbnail(id: String, complete: (Bitmap?) -> Unit) {
+        runIo({ store.thumbnail(id) }) { complete(it.getOrNull()) }
+    }
+
+    fun rename(title: String) = edit { it.copy(title = title.trim().take(80).ifBlank { it.title }) }
+
+    fun stroke(stroke: Stroke) {
+        val drawing = document ?: return
+        val layer = drawing.layers.firstOrNull { it.id == activeLayer && it.visible } ?: return
+        val pointCount = drawing.layers.sumOf { entry -> entry.strokes.sumOf { it.points.size } }
+        if (layer.strokes.size >= ProjectStore.MAX_LAYER_STROKES ||
+            pointCount + stroke.points.size > ProjectStore.MAX_PROJECT_POINTS) {
+            message = "This drawing has reached its stroke limit."
+            return
+        }
+        changeLayer(layer.id) { it.copy(strokes = it.strokes + stroke) }
+    }
+
+    fun selectLayer(id: String) { activeLayer = id }
+    fun toggleVisibility(id: String) = changeLayer(id) { it.copy(visible = !it.visible) }
+    fun opacity(id: String, value: Float) = changeLayer(id) { it.copy(opacity = value) }
+    fun renameLayer(id: String, name: String) = changeLayer(id) { it.copy(name = name) }
+
+    fun addLayer(image: Bitmap? = null) {
+        val drawing = document ?: return
+        if (drawing.layers.size >= MAX_LAYERS) {
+            message = "A drawing can have up to $MAX_LAYERS layers."
+            return
+        }
+        val index = (1..MAX_LAYERS).first { n -> drawing.layers.none { it.name == "Layer $n" } }
+        val layer = Layer(name = if (image == null) "Layer $index" else "Imported image", image = image)
+        edit { it.copy(layers = it.layers + layer) }
+        activeLayer = layer.id
+    }
+
+    fun moveLayer(id: String, offset: Int) = edit { drawing ->
+        val index = drawing.layers.indexOfFirst { it.id == id }
+        if (index < 0 || index + offset !in drawing.layers.indices) drawing
+        else drawing.copy(layers = drawing.layers.toMutableList().apply { add(index + offset, removeAt(index)) })
+    }
+
+    fun removeLayer(id: String) = edit { drawing ->
+        if (drawing.layers.size == 1) drawing else drawing.copy(layers = drawing.layers.filterNot { it.id == id })
+    }
+
+    fun clearLayer() = changeLayer(activeLayer) { it.copy(strokes = emptyList(), image = null) }
+
+    fun undo() {
+        val current = document ?: return
+        val previous = undo.removeLastOrNull() ?: return
+        redo.addLast(current)
+        publish(previous)
+    }
+
+    fun redo() {
+        val current = document ?: return
+        val next = redo.removeLastOrNull() ?: return
+        undo.addLast(current)
+        publish(next)
+    }
+
+    fun importImage(uri: Uri) {
+        val id = document?.id ?: return
+        runIo({ store.importImage(uri) }) { result ->
+            if (document?.id != id) return@runIo
+            result.onSuccess { addLayer(it) }.onFailure { message = "Couldn’t read this image." }
+        }
+    }
+
+    fun export(uri: Uri) {
+        val drawing = document ?: return
+        runIo({ store.export(drawing, uri) }) { result ->
+            message = if (result.isSuccess) "PNG exported." else "Couldn’t export this drawing."
+        }
+    }
+
+    private fun edit(change: (Drawing) -> Drawing) {
+        val current = document ?: return
+        val updated = change(current)
+        if (updated == current) return
+        if (undo.size == 48) undo.removeFirst()
+        undo.addLast(current)
+        redo.clear()
+        publish(updated)
+    }
+
+    private fun changeLayer(id: String, change: (Layer) -> Layer) =
+        edit { drawing -> drawing.copy(layers = drawing.layers.map { if (it.id == id) change(it) else it }) }
+
+    private fun publish(drawing: Drawing) {
+        if (drawing.layers.none { it.id == activeLayer }) activeLayer = drawing.layers.last().id
+        val updated = drawing.copy(modified = System.currentTimeMillis())
+        document = updated
+        save(updated)
+    }
+
+    private fun save(drawing: Drawing) {
+        if (saving) {
+            pendingSave = drawing
+            return
+        }
+        saving = true
+        saveFailed = false
+        runIo({ store.save(drawing) }) { result ->
+            saving = false
+            val latest = pendingSave
+            pendingSave = null
+            if (latest != null) {
+                save(latest)
+                return@runIo
+            }
+            saveFailed = result.isFailure
+            if (saveFailed) {
+                returnToGallery = false
+                message = "Couldn’t save this drawing."
+            } else if (returnToGallery) close()
+        }
+    }
+
+    private fun show(drawing: Drawing) {
+        undo.clear()
+        redo.clear()
+        returnToGallery = false
+        saveFailed = false
+        document = drawing
+        activeLayer = drawing.layers.last().id
+        brush = Brush(color = if (Color.luminance(drawing.paper) < 0.15f) Color.WHITE else Brush().color)
+    }
+
+    private fun close() {
+        returnToGallery = false
+        document = null
+        refresh()
+    }
+
+    private fun refresh() {
+        busy = true
+        runIo(store::list) { result ->
+            busy = false
+            result.onSuccess { projects = it }.onFailure { message = "Couldn’t read the drawing library." }
+        }
+    }
+
+    private fun <T> runIo(work: () -> T, complete: (Result<T>) -> Unit) {
+        ProjectStore.executor.execute {
+            val result = runCatching(work)
+            main.post { complete(result) }
+        }
+    }
+}
