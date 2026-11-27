@@ -54,8 +54,10 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         preferences.edit().putString("appearance", value.name).apply()
     }
 
-    fun create(title: String, width: Int, height: Int, paper: Int) {
+    fun create(width: Int, height: Int, paper: Int) {
         if (busy || document != null) return
+        require(validCanvasSize(width, height))
+        val title = "${drawingAdjectives.random()} ${drawingSubjects.random()} ${(10..99).random()}"
         val drawing = Drawing(title = title, width = width, height = height, paper = paper)
         show(drawing)
         save(drawing)
@@ -98,6 +100,24 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
 
     fun rename(title: String) = edit { it.copy(title = title.trim().take(80).ifBlank { it.title }) }
 
+    fun renameProject(project: ProjectSummary, title: String) {
+        val name = title.trim().take(80)
+        if (busy || name.isBlank() || name == project.title) return
+        busy = true
+        runIo({
+            val drawing = store.load(project.id)
+            store.save(drawing.copy(title = name, modified = System.currentTimeMillis()))
+            store.list()
+        }) { result ->
+            busy = false
+            result.onSuccess { projects = it }.onFailure { message = "Couldn’t rename this drawing." }
+        }
+    }
+
+    fun exportProject(id: String, uri: Uri) {
+        runIo({ store.export(store.load(id), uri) }, ::reportExport)
+    }
+
     fun stroke(stroke: Stroke) {
         val drawing = document ?: return
         val layer = drawing.layers.firstOrNull { it.id == activeLayer && it.visible } ?: return
@@ -114,6 +134,9 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     fun toggleVisibility(id: String) = changeLayer(id) { it.copy(visible = !it.visible) }
     fun opacity(id: String, value: Float) = changeLayer(id) { it.copy(opacity = value) }
     fun renameLayer(id: String, name: String) = changeLayer(id) { it.copy(name = name) }
+
+    fun placeImage(id: String, placement: ImagePlacement) =
+        changeLayer(id) { if (it.image != null) it.copy(placement = placement) else it }
 
     fun addLayer(image: Bitmap? = null) {
         val drawing = document ?: return
@@ -137,7 +160,9 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         if (drawing.layers.size == 1) drawing else drawing.copy(layers = drawing.layers.filterNot { it.id == id })
     }
 
-    fun clearLayer() = changeLayer(activeLayer) { it.copy(strokes = emptyList(), image = null) }
+    fun clearLayer() = changeLayer(activeLayer) {
+        it.copy(strokes = emptyList(), image = null, placement = ImagePlacement())
+    }
 
     fun undo() {
         val current = document ?: return
@@ -163,9 +188,11 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
 
     fun export(uri: Uri) {
         val drawing = document ?: return
-        runIo({ store.export(drawing, uri) }) { result ->
-            message = if (result.isSuccess) "PNG exported." else "Couldn’t export this drawing."
-        }
+        runIo({ store.export(drawing, uri) }, ::reportExport)
+    }
+
+    private fun reportExport(result: Result<Unit>) {
+        message = if (result.isSuccess) "PNG exported." else "Couldn’t export this drawing."
     }
 
     private fun edit(change: (Drawing) -> Drawing) {
@@ -242,3 +269,9 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         }
     }
 }
+
+private val drawingAdjectives = listOf("Quiet", "Amber", "Silver", "Soft", "Hidden", "Golden", "Violet", "Misty")
+private val drawingSubjects = listOf("Fern", "Dawn", "Breeze", "Garden", "Tide", "Orchard", "Comet", "Meadow")
+
+internal fun exportFilename(title: String): String =
+    title.map { if (it == '/' || it == '\\' || it.isISOControl()) '_' else it }.joinToString("") + ".png"

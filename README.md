@@ -2,10 +2,12 @@
 
 LibreSketch is an offline drawing studio for Android. Its Material 3 interface uses Everforest Light and Tokyo Night, with an appearance setting for either palette or the system preference.
 
-- Draw with the pen or translucent marker, erase on the active layer, and adjust brush size and color. Compatible styluses supply pressure.
+- Start a drawing from an aspect-ratio preset or enter a width and height in pixels. LibreSketch assigns a name automatically. Wide canvases request landscape on phones.
+- Draw with the pen or translucent marker, erase on the active layer, and adjust brush size. Pick a swatch, enter hex, or adjust RGB and alpha. Compatible styluses supply pressure.
 - Pinch to zoom and drag with two fingers to pan. Use **Options → Fit canvas** to reset the view.
-- Add, rename, reorder, hide and adjust the opacity of layers. Import an image as a layer with **Options → Import image**.
-- Undo and redo edits in the current editing session. Drawings save to a private local library and reopen as layered projects. Use **Options → Export PNG** to write a flattened image through Android's document picker.
+- Add, rename, hide and adjust the opacity of layers. Drag a layer handle to change the stacking order.
+- Use **Options → Import image** to add an image layer. Choose **Edit image** to crop it with a shape or freeform outline. Switch to **Transform** to move it, pinch and twist to change its size and angle, or drag a corner.
+- Undo and redo edits in the current editing session. Drawings autosave to a private local library. Open a drawing's three-dot menu to rename, export a PNG, or delete it.
 
 The app has no account requirement or internet permission. This initial version focuses on drawing and local files. It does not open Sony Sketch project containers or implement cloud sync and community features.
 

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package org.libresketch
 
-import android.graphics.Color as AndroidColor
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -9,23 +8,27 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -40,6 +43,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
     var colorPicker by rememberSaveable { mutableStateOf(false) }
     var rename by rememberSaveable { mutableStateOf(false) }
     var clear by rememberSaveable { mutableStateOf(false) }
+    var imageEditor by rememberSaveable { mutableStateOf(false) }
     var zoomReset by remember { mutableIntStateOf(0) }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) {
         it?.let(studio::export)
@@ -62,11 +66,11 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                             DropdownMenuItem(text = { Text("Rename drawing") }, onClick = { menu = false; rename = true })
                             DropdownMenuItem(text = { Text("Import image") }, onClick = { menu = false; import.launch("image/*") },
                                 enabled = drawing.layers.size < MAX_LAYERS)
+                            DropdownMenuItem(text = { Text("Edit selected image") }, onClick = { menu = false; imageEditor = true },
+                                enabled = active?.image != null)
                             DropdownMenuItem(text = { Text("Export PNG") }, onClick = {
                                 menu = false
-                                val name = drawing.title.map { if (it == '/' || it == '\\' || it.isISOControl()) '_' else it }
-                                    .joinToString("")
-                                export.launch("$name.png")
+                                export.launch(exportFilename(drawing.title))
                             })
                             DropdownMenuItem(text = { Text("Fit canvas") }, onClick = { menu = false; zoomReset++ })
                             DropdownMenuItem(text = { Text("Clear current layer") }, onClick = { menu = false; clear = true })
@@ -129,7 +133,18 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
             }
         }
     }
-    if (layers) ModalBottomSheet(onDismissRequest = { layers = false }) { LayerPanel(studio, drawing) }
+    if (layers) ModalBottomSheet(onDismissRequest = { layers = false }) {
+        LayerPanel(studio, drawing) {
+            layers = false
+            imageEditor = true
+        }
+    }
+    if (imageEditor && active?.image != null) {
+        ImageLayerEditor(drawing, active, dismiss = { imageEditor = false }) {
+            studio.placeImage(active.id, it)
+            imageEditor = false
+        }
+    }
     if (colorPicker) ColorDialog(studio.brush.color, { colorPicker = false }) {
         studio.brush = studio.brush.copy(color = it)
         colorPicker = false
@@ -149,6 +164,7 @@ private val swatches = listOf(
 )
 
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 private fun BrushTray(studio: Studio, chooseColor: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Surface(color = scheme.surface) {
@@ -156,8 +172,21 @@ private fun BrushTray(studio: Studio, chooseColor: () -> Unit) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Tool.entries.forEach { tool ->
-                    FilterChip(selected = studio.brush.tool == tool, onClick = { studio.brush = studio.brush.copy(tool = tool) },
-                        label = { Text(tool.name) })
+                    TooltipBox(
+                        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                        tooltip = { PlainTooltip { Text(tool.name) } },
+                        state = rememberTooltipState(),
+                    ) {
+                        val icon = when (tool) {
+                            Tool.Pen -> R.drawable.ic_pen
+                            Tool.Marker -> R.drawable.ic_marker
+                            Tool.Eraser -> R.drawable.ic_eraser
+                        }
+                        FilledTonalIconToggleButton(
+                            checked = studio.brush.tool == tool,
+                            onCheckedChange = { studio.brush = studio.brush.copy(tool = tool) },
+                        ) { Icon(painterResource(icon), contentDescription = tool.name) }
+                    }
                 }
                 TextButton(onClick = chooseColor) { Text("Color") }
             }
@@ -194,51 +223,37 @@ private fun BrushTray(studio: Studio, chooseColor: () -> Unit) {
 }
 
 @Composable
-private fun LayerPanel(studio: Studio, drawing: Drawing) {
+private fun LayerPanel(studio: Studio, drawing: Drawing, editImage: () -> Unit) {
     var renameId by rememberSaveable { mutableStateOf<String?>(null) }
     val active = drawing.layers.firstOrNull { it.id == studio.activeLayer }
     val index = drawing.layers.indexOf(active)
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically) {
-            Text("Layers", style = MaterialTheme.typography.headlineSmall)
-            FilledTonalButton(onClick = { studio.addLayer() }, enabled = drawing.layers.size < MAX_LAYERS) {
-                Text("Add layer")
-            }
-        }
-        LazyColumn(Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(drawing.layers.asReversed(), key = { it.id }) { layer ->
-                val selected = layer.id == active?.id
-                Surface(
-                    onClick = { studio.selectLayer(layer.id) },
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (selected) MaterialTheme.colorScheme.primaryContainer
-                    else MaterialTheme.colorScheme.surfaceContainerLow,
-                ) {
-                    Row(Modifier.fillMaxWidth().padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected, onClick = null, modifier = Modifier.padding(end = 10.dp))
-                        Text(layer.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        TextButton(onClick = { studio.toggleVisibility(layer.id) }) {
-                            Text(if (layer.visible) "Hide" else "Show")
-                        }
-                    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)) {
+        val stackHeight = (maxHeight - 160.dp).coerceIn(52.dp, 220.dp)
+        Column {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Layers", style = MaterialTheme.typography.headlineSmall)
+                FilledTonalButton(onClick = { studio.addLayer() }, enabled = drawing.layers.size < MAX_LAYERS) {
+                    Text("Add layer")
                 }
             }
-        }
-        active?.let { layer ->
-            var opacity by remember(layer.id, layer.opacity) { mutableFloatStateOf(layer.opacity) }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Opacity", style = MaterialTheme.typography.labelLarge)
-                Slider(opacity, { opacity = it }, modifier = Modifier.weight(1f).semantics { contentDescription = "Layer opacity" },
-                    onValueChangeFinished = { studio.opacity(layer.id, opacity) })
-                Text("${(opacity * 100).roundToInt()}%")
-            }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                TextButton(onClick = { renameId = layer.id }) { Text("Rename") }
-                TextButton(onClick = { studio.moveLayer(layer.id, 1) }, enabled = index < drawing.layers.lastIndex) { Text("Up") }
-                TextButton(onClick = { studio.moveLayer(layer.id, -1) }, enabled = index > 0) { Text("Down") }
-                TextButton(onClick = { studio.removeLayer(layer.id) }, enabled = drawing.layers.size > 1) { Text("Delete") }
+            LayerStack(studio, drawing.layers.asReversed(), stackHeight)
+            active?.let { layer ->
+                var opacity by remember(layer.id, layer.opacity) { mutableFloatStateOf(layer.opacity) }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Opacity", style = MaterialTheme.typography.labelLarge)
+                    Slider(opacity, { opacity = it }, modifier = Modifier.weight(1f).semantics { contentDescription = "Layer opacity" },
+                        onValueChangeFinished = { studio.opacity(layer.id, opacity) })
+                    Text("${(opacity * 100).roundToInt()}%")
+                }
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                    TextButton(onClick = { renameId = layer.id }) { Text("Rename") }
+                    if (layer.image != null) TextButton(onClick = editImage) { Text("Edit image") }
+                    TextButton(onClick = { studio.moveLayer(layer.id, 1) }, enabled = index < drawing.layers.lastIndex) { Text("Up") }
+                    TextButton(onClick = { studio.moveLayer(layer.id, -1) }, enabled = index > 0) { Text("Down") }
+                    TextButton(onClick = { studio.removeLayer(layer.id) }, enabled = drawing.layers.size > 1) { Text("Delete") }
+                }
             }
         }
     }
@@ -252,26 +267,58 @@ private fun LayerPanel(studio: Studio, drawing: Drawing) {
 
 @Composable
 private fun ColorDialog(original: Int, dismiss: () -> Unit, select: (Int) -> Unit) {
-    var hex by rememberSaveable { mutableStateOf(String.format(Locale.ROOT, "%06X", original and 0xFFFFFF)) }
-    val color = hex.takeIf { it.length == 6 }?.toIntOrNull(16)?.let { it or 0xFF000000.toInt() }
+    var color by rememberSaveable { mutableIntStateOf(original) }
+    var hex by rememberSaveable { mutableStateOf(colorHex(original)) }
+    val hexValid = hex.length == 6 || hex.length == 8
     AlertDialog(
         onDismissRequest = dismiss, title = { Text("Brush color") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Box(Modifier.fillMaxWidth().height(44.dp).clip(MaterialTheme.shapes.small)
-                    .background(Color(color ?: AndroidColor.TRANSPARENT))
-                    .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small))
-                OutlinedTextField(hex, { hex = it.filter { char -> char in "0123456789abcdefABCDEF" }.take(6) },
-                    prefix = { Text("#") }, label = { Text("Hex color") }, singleLine = true)
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Canvas(Modifier.fillMaxWidth().height(36.dp).clip(MaterialTheme.shapes.small)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small)) {
+                    val tile = 9.dp.toPx()
+                    drawRect(Color.White)
+                    for (column in 0..(size.width / tile).toInt()) {
+                        for (row in 0..(size.height / tile).toInt()) {
+                            if ((column + row) % 2 == 0) drawRect(Color(0xFFC3C8CA),
+                                Offset(column * tile, row * tile), Size(tile, tile))
+                        }
+                    }
+                    drawRect(Color(color))
+                }
+                OutlinedTextField(hex, { value ->
+                    hex = value.filter { it in "0123456789abcdefABCDEF" }.take(8)
+                    if (hex.length == 6) color = (color and 0xFF000000.toInt()) or hex.toInt(16)
+                    if (hex.length == 8) {
+                        val rgba = hex.toLong(16)
+                        color = ((rgba and 255) shl 24 or (rgba shr 8)).toInt()
+                    }
+                }, prefix = { Text("#") }, label = { Text("Hex color") },
+                    placeholder = { Text("RRGGBB or RRGGBBAA") }, singleLine = true,
+                    isError = !hexValid, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
+                listOf("Red" to 16, "Green" to 8, "Blue" to 0, "Alpha" to 24).forEach { (name, shift) ->
+                    val channel = color ushr shift and 255
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(name, Modifier.width(45.dp), style = MaterialTheme.typography.labelMedium)
+                        Slider(channel.toFloat(), { value ->
+                            color = (color and (255 shl shift).inv()) or (value.roundToInt() shl shift)
+                            hex = colorHex(color)
+                        }, valueRange = 0f..255f, modifier = Modifier.weight(1f).semantics { contentDescription = name })
+                        Text(channel.toString(), Modifier.width(30.dp), style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
-        confirmButton = { Button(enabled = color != null, onClick = { color?.let(select) }) { Text("Use color") } },
+        confirmButton = { Button(enabled = hexValid, onClick = { select(color) }) { Text("Use color") } },
     )
 }
 
+private fun colorHex(color: Int): String =
+    String.format(Locale.ROOT, "%06X%02X", color and 0xFFFFFF, color ushr 24)
+
 @Composable
-private fun NameDialog(title: String, original: String, dismiss: () -> Unit, save: (String) -> Unit) {
+internal fun NameDialog(title: String, original: String, dismiss: () -> Unit, save: (String) -> Unit) {
     var value by rememberSaveable { mutableStateOf(original) }
     AlertDialog(
         onDismissRequest = dismiss, title = { Text(title) },

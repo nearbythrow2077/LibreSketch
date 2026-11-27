@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package org.libresketch
 
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -25,6 +26,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val studio: Studio = viewModel()
+            val wideCanvas = studio.document?.let { it.width > it.height } == true
+            LaunchedEffect(wideCanvas) {
+                requestedOrientation = if (wideCanvas) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
             val dark = when (studio.appearance) {
                 Appearance.System -> isSystemInDarkTheme()
                 Appearance.Light -> false
