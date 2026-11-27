@@ -4,16 +4,27 @@ package org.libresketch
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import android.graphics.RenderNode
+import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withMatrix
 import java.util.UUID
 import kotlin.math.min
 
 internal const val DEFAULT_SIZE = 1200
 internal const val MAX_LAYERS = 12
+internal const val MAX_CANVAS_SIDE = 4096
+internal const val MAX_CANVAS_PIXELS = 8_388_608
+
+internal fun validCanvasSize(width: Int, height: Int): Boolean =
+    width in 1..MAX_CANVAS_SIDE && height in 1..MAX_CANVAS_SIDE && width * height <= MAX_CANVAS_PIXELS
 
 internal fun newId(): String = UUID.randomUUID().toString()
 
@@ -30,6 +41,7 @@ internal data class Layer(
     val opacity: Float = 1f,
     val image: Bitmap? = null,
     val strokes: List<Stroke> = emptyList(),
+    val placement: ImagePlacement = ImagePlacement(),
 )
 
 internal data class Drawing(
@@ -42,39 +54,54 @@ internal data class Drawing(
     val layers: List<Layer> = listOf(Layer()),
 )
 
-internal class DrawingRenderer {
+internal class DrawingRenderer(interactive: Boolean = false) {
     private val mark = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
     private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val imageBounds = RectF()
+    private val imageMatrix = Matrix()
+    private val imageClip = Path()
     private val clear = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    private val partialErase = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+    private val erasePaint = Paint()
+    private val strokeBounds = RectF()
+    private val hardware = if (interactive && Build.VERSION.SDK_INT >= 29) HardwareLayers() else null
 
     fun draw(canvas: Canvas, drawing: Drawing, activeLayer: String? = null, preview: Stroke? = null) {
         val clip = canvas.save()
         canvas.clipRect(0f, 0f, drawing.width.toFloat(), drawing.height.toFloat())
         canvas.drawColor(drawing.paper)
+        if (Build.VERSION.SDK_INT >= 29) hardware?.retain(drawing.layers)
         for (layer in drawing.layers) {
             if (!layer.visible || layer.opacity <= 0f) continue
             val pending = preview.takeIf { layer.id == activeLayer }
             val isolated = layer.opacity < 1f || pending?.brush?.tool == Tool.Eraser ||
-                layer.strokes.any { it.brush.tool == Tool.Eraser }
+                (hardware == null || !canvas.isHardwareAccelerated) && hasEraser(layer)
             val checkpoint = if (isolated) {
                 canvas.saveLayerAlpha(0f, 0f, drawing.width.toFloat(), drawing.height.toFloat(),
                     (layer.opacity * 255).toInt())
             } else {
                 canvas.save()
             }
-            layer.image?.let { bitmap ->
-                val scale = min(drawing.width.toFloat() / bitmap.width, drawing.height.toFloat() / bitmap.height)
-                val x = (drawing.width - bitmap.width * scale) / 2f
-                val y = (drawing.height - bitmap.height * scale) / 2f
-                imageBounds.set(x, y, x + bitmap.width * scale, y + bitmap.height * scale)
-                canvas.drawBitmap(bitmap, null, imageBounds, imagePaint)
+            if (hardware != null && canvas.isHardwareAccelerated && Build.VERSION.SDK_INT >= 29) {
+                hardware.draw(canvas, drawing, layer, ::drawContent)
+            } else {
+                drawContent(canvas, drawing, layer)
             }
-            layer.strokes.forEach { stroke(canvas, it) }
             pending?.let { stroke(canvas, it) }
             canvas.restoreToCount(checkpoint)
         }
         canvas.restoreToCount(clip)
+    }
+
+    private fun drawContent(canvas: Canvas, drawing: Drawing, layer: Layer) {
+        layer.image?.let { bitmap ->
+            canvas.withMatrix(layer.placement.matrix(bitmap, drawing.width, drawing.height, imageMatrix)) {
+                layer.placement.crop?.let { clipPath(it.outline(imageClip)) }
+                imageBounds.set(0f, 0f, 1f, 1f)
+                drawBitmap(bitmap, null, imageBounds, imagePaint)
+            }
+        }
+        layer.strokes.forEach { stroke(canvas, it) }
     }
 
     fun bitmap(drawing: Drawing, longestSide: Int): Bitmap {
@@ -91,11 +118,30 @@ internal class DrawingRenderer {
         val points = stroke.points
         val first = points.firstOrNull() ?: return
         val brush = stroke.brush
+        val alpha = Color.alpha(brush.color)
+        val effectiveAlpha = if (brush.tool == Tool.Marker) alpha * 83 / 255 else alpha
+        if (effectiveAlpha == 0) return
         mark.color = brush.color
-        if (brush.tool == Tool.Marker) mark.alpha = 255
-        mark.xfermode = if (brush.tool == Tool.Eraser) clear else null
-        val marker = if (brush.tool == Tool.Marker) canvas.saveLayerAlpha(null, 83) else null
         val width = brush.width
+        var group: Int? = null
+        if (effectiveAlpha < 255) {
+            strokeBounds.set(first.x, first.y, first.x, first.y)
+            for (point in points) {
+                strokeBounds.left = minOf(strokeBounds.left, point.x)
+                strokeBounds.top = minOf(strokeBounds.top, point.y)
+                strokeBounds.right = maxOf(strokeBounds.right, point.x)
+                strokeBounds.bottom = maxOf(strokeBounds.bottom, point.y)
+            }
+            val pad = width / 2f + 2f
+            strokeBounds.inset(-pad, -pad)
+            mark.alpha = 255
+            group = if (brush.tool == Tool.Eraser) {
+                erasePaint.alpha = effectiveAlpha
+                erasePaint.xfermode = partialErase
+                canvas.saveLayer(strokeBounds, erasePaint)
+            } else canvas.saveLayerAlpha(strokeBounds, effectiveAlpha)
+        }
+        mark.xfermode = if (brush.tool == Tool.Eraser && group == null) clear else null
         if (points.size == 1) {
             canvas.drawCircle(first.x, first.y, width * first.pressure / 2f, mark)
         } else {
@@ -106,7 +152,44 @@ internal class DrawingRenderer {
                 canvas.drawLine(a.x, a.y, b.x, b.y, mark)
             }
         }
-        if (marker != null) canvas.restoreToCount(marker)
+        if (group != null) canvas.restoreToCount(group)
         mark.xfermode = null
+    }
+}
+
+private fun hasEraser(layer: Layer): Boolean = layer.strokes.any { it.brush.tool == Tool.Eraser }
+
+/** Retain committed drawing commands in the hardware display list across input frames. */
+@RequiresApi(29)
+private class HardwareLayers {
+    private data class Cached(val layer: Layer, val width: Int, val height: Int, val node: RenderNode)
+    private val layers = mutableMapOf<String, Cached>()
+
+    fun retain(visibleLayers: List<Layer>) {
+        if (layers.size > visibleLayers.size || layers.keys.any { id -> visibleLayers.none { it.id == id } }) {
+            layers.keys.retainAll(visibleLayers.map { it.id }.toSet())
+        }
+    }
+
+    fun draw(canvas: Canvas, drawing: Drawing, layer: Layer, record: (Canvas, Drawing, Layer) -> Unit) {
+        val cached = layers[layer.id]
+        val node = cached?.node ?: RenderNode("LibreSketch layer")
+        if (cached == null || cached.layer.strokes !== layer.strokes || cached.layer.image !== layer.image ||
+            cached.layer.placement != layer.placement || cached.width != drawing.width || cached.height != drawing.height ||
+            !node.hasDisplayList()) {
+            node.setPosition(0, 0, drawing.width, drawing.height)
+            val recording = node.beginRecording()
+            try {
+                if (hasEraser(layer)) {
+                    val checkpoint = recording.saveLayer(null, null)
+                    record(recording, drawing, layer)
+                    recording.restoreToCount(checkpoint)
+                } else record(recording, drawing, layer)
+            } finally {
+                node.endRecording()
+            }
+            layers[layer.id] = Cached(layer, drawing.width, drawing.height, node)
+        }
+        canvas.drawRenderNode(node)
     }
 }

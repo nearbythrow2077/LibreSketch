@@ -31,11 +31,11 @@ internal class ProjectStore(private val context: Context) {
             if (name.endsWith(EXTENSION)) name.removeSuffix(EXTENSION) else null
         }
         .distinct()
-        .mapNotNull { id -> runCatching { read(id) { header(id, it) } }.getOrNull() }
+        .mapNotNull { id -> runCatching { read(id) { header(id, it).summary } }.getOrNull() }
         .sortedByDescending { it.modified }.toList()
 
     fun load(id: String): Drawing = read(id) { input ->
-        val summary = header(id, input)
+        val (summary, version) = header(id, input)
         val paper = input.readInt()
         var remainingPoints = MAX_PROJECT_POINTS
         val layers = List(input.readInt().bounded(1, MAX_LAYERS)) {
@@ -45,6 +45,10 @@ internal class ProjectStore(private val context: Context) {
             val opacity = input.readFloat().also { require(it in 0f..1f) }
             val bytes = input.readInt().bounded(0, MAX_IMAGE_BYTES)
             val bitmap = if (bytes == 0) null else decodeImage(ByteArray(bytes).also(input::readFully))
+            val placement = if (version >= 2 && input.readBoolean()) {
+                require(bitmap != null)
+                readPlacement(input)
+            } else ImagePlacement()
             val strokes = List(input.readInt().bounded(0, MAX_LAYER_STROKES)) {
                 val tool = Tool.entries[input.readUnsignedByte().bounded(0, Tool.entries.lastIndex)]
                 val brush = Brush(tool, input.readInt(), input.readFloat().also { require(it in 1f..200f) })
@@ -55,7 +59,7 @@ internal class ProjectStore(private val context: Context) {
                         input.readFloat().also { require(it in 0.15f..1f) })
                 })
             }
-            Layer(layerId, name, visible, opacity, bitmap, strokes)
+            Layer(layerId, name, visible, opacity, bitmap, strokes, placement)
         }
         require(input.read() == -1)
         Drawing(id, summary.title, summary.modified, summary.width, summary.height, paper, layers)
@@ -78,8 +82,10 @@ internal class ProjectStore(private val context: Context) {
     }
 
     private fun writeDrawing(drawing: Drawing, output: DataOutputStream) {
+        val version = if (drawing.width > MAX_IMAGE_SIDE || drawing.height > MAX_IMAGE_SIDE ||
+            drawing.layers.any { it.image != null && it.placement != ImagePlacement() }) FORMAT_VERSION else 1
         output.writeInt(MAGIC)
-        output.writeInt(FORMAT_VERSION)
+        output.writeInt(version)
         output.writeUTF(drawing.title)
         output.writeLong(drawing.modified)
         output.writeInt(drawing.width)
@@ -96,6 +102,11 @@ internal class ProjectStore(private val context: Context) {
             }
             output.writeInt(image?.size ?: 0)
             image?.let(output::write)
+            if (version >= 2) {
+                val edited = image != null && layer.placement != ImagePlacement()
+                output.writeBoolean(edited)
+                if (edited) writePlacement(output, layer.placement)
+            }
             output.writeInt(layer.strokes.size)
             layer.strokes.forEach { stroke ->
                 output.writeByte(stroke.brush.tool.ordinal)
@@ -107,6 +118,40 @@ internal class ProjectStore(private val context: Context) {
                     output.writeFloat(point.y)
                     output.writeFloat(point.pressure)
                 }
+            }
+        }
+    }
+
+    private fun readPlacement(input: DataInputStream): ImagePlacement {
+        val x = input.readFloat().also { require(it in -4f..5f) }
+        val y = input.readFloat().also { require(it in -4f..5f) }
+        val scale = input.readFloat().also { require(it in 0.05f..20f) }
+        val rotation = input.readFloat().also { require(it in -360f..360f) }
+        val crop = if (input.readBoolean()) {
+            val shape = CropShape.entries[input.readUnsignedByte().bounded(0, CropShape.entries.lastIndex)]
+            val range = if (shape == CropShape.Freeform) 3..MAX_CROP_POINTS else 2..2
+            val points = List(input.readInt().bounded(range.first, range.last)) {
+                Point(input.readFloat().also { require(it in 0f..1f) },
+                    input.readFloat().also { require(it in 0f..1f) })
+            }
+            Crop(shape, points)
+        } else null
+        return ImagePlacement(x, y, scale, rotation, crop)
+    }
+
+    private fun writePlacement(output: DataOutputStream, placement: ImagePlacement) {
+        output.writeFloat(placement.centerX)
+        output.writeFloat(placement.centerY)
+        output.writeFloat(placement.scale)
+        output.writeFloat(placement.rotation)
+        val crop = placement.crop
+        output.writeBoolean(crop != null)
+        if (crop != null) {
+            output.writeByte(crop.shape.ordinal)
+            output.writeInt(crop.points.size)
+            crop.points.forEach { point ->
+                output.writeFloat(point.x)
+                output.writeFloat(point.y)
             }
         }
     }
@@ -141,10 +186,17 @@ internal class ProjectStore(private val context: Context) {
         }
     }
 
-    private fun header(id: String, input: DataInputStream): ProjectSummary {
-        require(input.readInt() == MAGIC && input.readInt() == FORMAT_VERSION)
-        return ProjectSummary(id, input.readUTF(), input.readLong(),
-            input.readInt().bounded(1, MAX_IMAGE_SIDE), input.readInt().bounded(1, MAX_IMAGE_SIDE))
+    private data class ProjectHeader(val summary: ProjectSummary, val version: Int)
+
+    private fun header(id: String, input: DataInputStream): ProjectHeader {
+        require(input.readInt() == MAGIC)
+        val version = input.readInt().bounded(1, FORMAT_VERSION)
+        val title = input.readUTF()
+        val modified = input.readLong()
+        val width = input.readInt()
+        val height = input.readInt()
+        require(validCanvasSize(width, height))
+        return ProjectHeader(ProjectSummary(id, title, modified, width, height), version)
     }
 
     private fun decodeImage(bytes: ByteArray): Bitmap {
@@ -168,12 +220,13 @@ internal class ProjectStore(private val context: Context) {
 
     companion object {
         private const val MAGIC = 0x4c534b31
-        private const val FORMAT_VERSION = 1
+        private const val FORMAT_VERSION = 2
         private const val EXTENSION = ".lsk"
         private const val MAX_IMAGE_SIDE = 1800
         private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024
         const val MAX_PROJECT_POINTS = 1_000_000
         const val MAX_LAYER_STROKES = 5000
+        const val MAX_CROP_POINTS = 1024
         val executor = Executors.newSingleThreadExecutor()
     }
 }

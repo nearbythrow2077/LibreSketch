@@ -12,7 +12,7 @@ import androidx.core.graphics.withTranslation
 import kotlin.math.min
 
 internal class PaperView(context: Context) : View(context) {
-    private val drawingRenderer = DrawingRenderer()
+    private val drawingRenderer = DrawingRenderer(interactive = true)
     private val frame = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val paperBounds = RectF()
     private val points = mutableListOf<Point>()
