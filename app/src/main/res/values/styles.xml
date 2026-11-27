@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">LibreSketch</string>
+    <style name="Theme.LibreSketch" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FDF6E3</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>
