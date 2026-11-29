@@ -21,14 +21,13 @@ import kotlin.math.sign
 
 internal class ImageEditView(context: Context) : View(context) {
     private val renderer = DrawingRenderer(interactive = true)
-    private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val dim = Paint().apply { color = 0x99000000.toInt() }
+    private val croppedPreview = CroppedImages()
+    private val fadedImage = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 70 }
     private val guide = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val pin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val density = resources.displayMetrics.density
     private val bounds = RectF()
     private val outline = Path()
-    private val outside = Path()
     private val cropMatrix = Matrix()
     private val freeform = mutableListOf<Point>()
     private var document: Drawing? = null
@@ -68,16 +67,13 @@ internal class ImageEditView(context: Context) : View(context) {
         val bitmap = selected.image ?: return
         if (mode == ImageEditMode.Crop) {
             fit(bitmap.width, bitmap.height)
-            canvas.drawBitmap(bitmap, null, bounds, imagePaint)
-            val path = (candidate ?: placement.crop)?.outline(outline) ?: return
+            val crop = candidate ?: placement.crop
+            if (crop != null) canvas.drawBitmap(bitmap, null, bounds, fadedImage)
+            croppedPreview.draw(canvas, bitmap, bounds, crop)
+            val path = crop?.outline(outline) ?: return
             cropMatrix.setScale(bounds.width(), bounds.height())
             cropMatrix.postTranslate(bounds.left, bounds.top)
             path.transform(cropMatrix)
-            outside.rewind()
-            outside.fillType = Path.FillType.EVEN_ODD
-            outside.addRect(bounds, Path.Direction.CW)
-            outside.addPath(path)
-            canvas.drawPath(outside, dim)
             canvas.drawPath(path, guide)
         } else {
             val scale = fit(drawing.width, drawing.height)
@@ -141,9 +137,10 @@ internal class ImageEditView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
                 val first = startCrop ?: return
-                candidate = if (shape == CropShape.Freeform) {
+                val oldCrop = placement.crop
+                val points = if (shape == CropShape.Freeform) {
                     if (freeform.size < ProjectStore.MAX_CROP_POINTS && freeform.last() != current) freeform.add(current)
-                    if (freeform.size >= 3) Crop(shape, freeform.toList()) else null
+                    if (freeform.size >= 3) freeform.toList() else null
                 } else {
                     val last = if (shape == CropShape.Circle || shape == CropShape.Square) {
                         val width = (current.x - first.x) * imageWidth
@@ -152,13 +149,14 @@ internal class ImageEditView(context: Context) : View(context) {
                         Point((first.x + sign(width) * side / imageWidth).coerceIn(0f, 1f),
                             (first.y + sign(height) * side / imageHeight).coerceIn(0f, 1f))
                     } else current
-                    Crop(shape, listOf(first, last))
+                    listOf(first, last)
                 }
+                candidate = points?.let { Crop(shape, it, inverted = oldCrop?.inverted == true) }
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     candidate?.let {
                         val area = it.bounds()
                         if (area.width() * imageWidth >= 1f && area.height() * imageHeight >= 1f) {
-                            update(placement.copy(crop = it))
+                            update(placement.copy(crop = it.copy(featherPx = oldCrop?.featherPx ?: 0)))
                         }
                     }
                 }
@@ -238,7 +236,7 @@ internal class ImageEditView(context: Context) : View(context) {
         Point(((x - bounds.left) / bounds.width()).coerceIn(0f, 1f), ((y - bounds.top) / bounds.height()).coerceIn(0f, 1f))
 
     private fun transformCorners(drawing: Drawing, selected: Layer, scale: Float): FloatArray {
-        val crop = placement.crop?.bounds() ?: RectF(0f, 0f, 1f, 1f)
+        val crop = placement.crop?.takeUnless { it.inverted }?.bounds() ?: RectF(0f, 0f, 1f, 1f)
         val corners = floatArrayOf(crop.left, crop.top, crop.right, crop.top,
             crop.right, crop.bottom, crop.left, crop.bottom)
         placement.matrix(requireNotNull(selected.image), drawing.width, drawing.height).apply {

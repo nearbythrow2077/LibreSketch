@@ -6,7 +6,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
@@ -14,6 +13,7 @@ import android.graphics.RenderNode
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.core.graphics.createBitmap
+import androidx.core.graphics.get
 import androidx.core.graphics.withMatrix
 import java.util.UUID
 import kotlin.math.min
@@ -56,10 +56,9 @@ internal data class Drawing(
 
 internal class DrawingRenderer(interactive: Boolean = false) {
     private val mark = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
-    private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val images = CroppedImages()
     private val imageBounds = RectF()
     private val imageMatrix = Matrix()
-    private val imageClip = Path()
     private val clear = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     private val partialErase = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
     private val erasePaint = Paint()
@@ -96,9 +95,8 @@ internal class DrawingRenderer(interactive: Boolean = false) {
     private fun drawContent(canvas: Canvas, drawing: Drawing, layer: Layer) {
         layer.image?.let { bitmap ->
             canvas.withMatrix(layer.placement.matrix(bitmap, drawing.width, drawing.height, imageMatrix)) {
-                layer.placement.crop?.let { clipPath(it.outline(imageClip)) }
                 imageBounds.set(0f, 0f, 1f, 1f)
-                drawBitmap(bitmap, null, imageBounds, imagePaint)
+                images.draw(this, bitmap, imageBounds, layer.placement.crop)
             }
         }
         layer.strokes.forEach { stroke(canvas, it) }
@@ -112,6 +110,18 @@ internal class DrawingRenderer(interactive: Boolean = false) {
         canvas.scale(bitmap.width.toFloat() / drawing.width, bitmap.height.toFloat() / drawing.height)
         draw(canvas, drawing)
         return bitmap
+    }
+
+    fun sample(drawing: Drawing, x: Int, y: Int): Int {
+        val pixel = createBitmap(1, 1)
+        try {
+            val canvas = Canvas(pixel)
+            canvas.translate(-x.toFloat(), -y.toFloat())
+            draw(canvas, drawing)
+            return pixel[0, 0]
+        } finally {
+            pixel.recycle()
+        }
     }
 
     private fun stroke(canvas: Canvas, stroke: Stroke) {

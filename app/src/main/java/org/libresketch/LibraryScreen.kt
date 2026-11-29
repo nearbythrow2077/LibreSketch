@@ -2,8 +2,6 @@
 package org.libresketch
 
 import android.graphics.Bitmap
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -33,19 +31,14 @@ import kotlin.coroutines.suspendCoroutine
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun LibraryScreen(studio: Studio, snackbar: SnackbarHostState) {
+internal fun LibraryScreen(
+    studio: Studio, snackbar: SnackbarHostState, exportPicture: (String) -> Unit, onSettings: () -> Unit,
+) {
     var newDrawing by rememberSaveable { mutableStateOf(false) }
-    var appearance by rememberSaveable { mutableStateOf(false) }
     var deleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var renameId by rememberSaveable { mutableStateOf<String?>(null) }
-    var exportId by rememberSaveable { mutableStateOf<String?>(null) }
     val delete = studio.projects.firstOrNull { it.id == deleteId }
     val rename = studio.projects.firstOrNull { it.id == renameId }
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
-        val id = exportId
-        exportId = null
-        if (uri != null && id != null) studio.exportProject(id, uri)
-    }
 
     Scaffold(
         topBar = {
@@ -54,7 +47,9 @@ internal fun LibraryScreen(studio: Studio, snackbar: SnackbarHostState) {
                     Image(painterResource(R.drawable.ic_libresketch), null, Modifier.size(32.dp))
                     Text("LibreSketch")
                 }
-            }, actions = { TextButton(onClick = { appearance = true }) { Text("Appearance") } })
+            }, actions = {
+                IconButton(onClick = onSettings) { Icon(painterResource(R.drawable.ic_settings), "Settings") }
+            })
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { insets ->
@@ -94,10 +89,8 @@ internal fun LibraryScreen(studio: Studio, snackbar: SnackbarHostState) {
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     items(studio.projects, key = { it.id }) { item ->
-                        ProjectCard(item, studio, { studio.open(item.id) }, { renameId = item.id }, {
-                            exportId = item.id
-                            export.launch(exportFilename(item.title))
-                        }, { deleteId = item.id })
+                        ProjectCard(item, studio, { studio.open(item.id) }, { renameId = item.id },
+                            { exportPicture(item.id) }, { deleteId = item.id })
                     }
                 }
             }
@@ -108,26 +101,6 @@ internal fun LibraryScreen(studio: Studio, snackbar: SnackbarHostState) {
         newDrawing = false
         studio.create(width, height, color)
     }
-    if (appearance) AlertDialog(
-        onDismissRequest = { appearance = false }, title = { Text("Appearance") },
-        text = {
-            Column {
-                Appearance.entries.forEach { value ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected = value == studio.appearance, onClick = { studio.theme(value) })
-                        TextButton(onClick = { studio.theme(value) }) {
-                            Text(when (value) {
-                                Appearance.System -> "Follow system"
-                                Appearance.Light -> "Everforest Light"
-                                Appearance.Dark -> "Tokyo Night"
-                            })
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { appearance = false }) { Text("Done") } },
-    )
     if (delete != null) ConfirmDialog("Delete drawing?", "“${delete.title}” will be removed from this device.", "Delete",
         { deleteId = null }, { deleteId = null; studio.delete(delete) })
     if (rename != null) NameDialog("Rename drawing", rename.title, { renameId = null }) {
