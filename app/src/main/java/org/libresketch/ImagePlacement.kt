@@ -14,6 +14,8 @@ internal enum class CropShape(val label: String) {
 internal data class Crop(
     val shape: CropShape,
     val points: List<Point>,
+    val inverted: Boolean = false,
+    val featherPx: Int = 0,
 ) {
     fun bounds() = RectF(points.minOf { it.x }, points.minOf { it.y }, points.maxOf { it.x }, points.maxOf { it.y })
 
@@ -30,6 +32,8 @@ internal data class Crop(
         }
     }
 }
+
+internal const val MAX_FEATHER_PX = 64
 
 internal data class ImagePlacement(
     val centerX: Float = 0.5f,

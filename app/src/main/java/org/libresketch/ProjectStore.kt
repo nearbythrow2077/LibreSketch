@@ -2,10 +2,17 @@
 package org.libresketch
 
 import android.content.Context
+import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.util.AtomicFile
+import androidx.annotation.RequiresApi
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -13,6 +20,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FilterOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
@@ -47,7 +55,7 @@ internal class ProjectStore(private val context: Context) {
             val bitmap = if (bytes == 0) null else decodeImage(ByteArray(bytes).also(input::readFully))
             val placement = if (version >= 2 && input.readBoolean()) {
                 require(bitmap != null)
-                readPlacement(input)
+                readPlacement(input, version)
             } else ImagePlacement()
             val strokes = List(input.readInt().bounded(0, MAX_LAYER_STROKES)) {
                 val tool = Tool.entries[input.readUnsignedByte().bounded(0, Tool.entries.lastIndex)]
@@ -82,8 +90,13 @@ internal class ProjectStore(private val context: Context) {
     }
 
     private fun writeDrawing(drawing: Drawing, output: DataOutputStream) {
-        val version = if (drawing.width > MAX_IMAGE_SIDE || drawing.height > MAX_IMAGE_SIDE ||
-            drawing.layers.any { it.image != null && it.placement != ImagePlacement() }) FORMAT_VERSION else 1
+        val imagePlacements = drawing.layers.filter { it.image != null }.map { it.placement }
+        val version = when {
+            imagePlacements.any { it.crop?.let { crop -> crop.inverted || crop.featherPx > 0 } == true } -> 3
+            drawing.width > MAX_IMAGE_SIDE || drawing.height > MAX_IMAGE_SIDE ||
+                imagePlacements.any { it != ImagePlacement() } -> 2
+            else -> 1
+        }
         output.writeInt(MAGIC)
         output.writeInt(version)
         output.writeUTF(drawing.title)
@@ -105,7 +118,7 @@ internal class ProjectStore(private val context: Context) {
             if (version >= 2) {
                 val edited = image != null && layer.placement != ImagePlacement()
                 output.writeBoolean(edited)
-                if (edited) writePlacement(output, layer.placement)
+                if (edited) writePlacement(output, layer.placement, version)
             }
             output.writeInt(layer.strokes.size)
             layer.strokes.forEach { stroke ->
@@ -122,7 +135,7 @@ internal class ProjectStore(private val context: Context) {
         }
     }
 
-    private fun readPlacement(input: DataInputStream): ImagePlacement {
+    private fun readPlacement(input: DataInputStream, version: Int): ImagePlacement {
         val x = input.readFloat().also { require(it in -4f..5f) }
         val y = input.readFloat().also { require(it in -4f..5f) }
         val scale = input.readFloat().also { require(it in 0.05f..20f) }
@@ -134,12 +147,14 @@ internal class ProjectStore(private val context: Context) {
                 Point(input.readFloat().also { require(it in 0f..1f) },
                     input.readFloat().also { require(it in 0f..1f) })
             }
-            Crop(shape, points)
+            val inverted = version >= 3 && input.readBoolean()
+            val feather = if (version >= 3) input.readUnsignedByte().bounded(0, MAX_FEATHER_PX) else 0
+            Crop(shape, points, inverted, feather)
         } else null
         return ImagePlacement(x, y, scale, rotation, crop)
     }
 
-    private fun writePlacement(output: DataOutputStream, placement: ImagePlacement) {
+    private fun writePlacement(output: DataOutputStream, placement: ImagePlacement, version: Int) {
         output.writeFloat(placement.centerX)
         output.writeFloat(placement.centerY)
         output.writeFloat(placement.scale)
@@ -152,6 +167,10 @@ internal class ProjectStore(private val context: Context) {
             crop.points.forEach { point ->
                 output.writeFloat(point.x)
                 output.writeFloat(point.y)
+            }
+            if (version >= 3) {
+                output.writeBoolean(crop.inverted)
+                output.writeByte(crop.featherPx)
             }
         }
     }
@@ -166,11 +185,95 @@ internal class ProjectStore(private val context: Context) {
         return renderer.bitmap(load(id), 256)
     }
 
-    fun export(drawing: Drawing, uri: Uri) {
+    fun exportPng(drawing: Drawing, folder: Uri?) {
+        val name = drawing.title.map { if (it.isISOControl() || it in "/\\:\"<>|?*") '_' else it }
+            .joinToString("").trim('.', ' ').ifBlank { "LibreSketch" }
+        when {
+            folder != null -> writeDocument(drawing, name, folder)
+            Build.VERSION.SDK_INT >= 29 -> publishPicture(drawing, name)
+            else -> writeLegacyPicture(drawing, name)
+        }
+    }
+
+    fun folderName(folder: Uri): String {
+        val documentId = DocumentsContract.getTreeDocumentId(folder)
+        val label = runCatching {
+            val document = DocumentsContract.buildDocumentUriUsingTree(folder, documentId)
+            val fields = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            context.contentResolver.query(document, fields, null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        }.getOrNull()
+        return label?.takeIf { it.isNotBlank() }
+            ?: documentId.substringAfter(':').trimEnd('/').substringAfterLast('/').ifBlank { "Selected folder" }
+    }
+
+    private fun writeDocument(drawing: Drawing, name: String, folder: Uri) {
+        val resolver = context.contentResolver
+        val directory = DocumentsContract.buildDocumentUriUsingTree(folder, DocumentsContract.getTreeDocumentId(folder))
+        val entry = DocumentsContract.createDocument(resolver, directory, "image/png", "$name.png")
+            ?: throw IOException("Cannot create a PNG in the selected folder")
+        try {
+            writePng(drawing) { resolver.openOutputStream(entry) ?: throw IOException("Cannot open PNG") }
+        } catch (failure: Throwable) {
+            try {
+                DocumentsContract.deleteDocument(resolver, entry)
+            } catch (cleanup: Exception) {
+                failure.addSuppressed(cleanup)
+            }
+            throw failure
+        }
+    }
+
+    @RequiresApi(29)
+    private fun publishPicture(drawing: Drawing, name: String) {
+        val resolver = context.contentResolver
+        val fields = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "$name.png")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val pictures = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val entry = resolver.insert(pictures, fields) ?: throw IOException("Cannot create a PNG in Pictures")
+        try {
+            writePng(drawing) { resolver.openOutputStream(entry) ?: throw IOException("Cannot open PNG") }
+            val published = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            check(resolver.update(entry, published, null, null) == 1)
+        } catch (failure: Throwable) {
+            try {
+                resolver.delete(entry, null, null)
+            } catch (cleanup: Exception) {
+                failure.addSuppressed(cleanup)
+            }
+            throw failure
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun writeLegacyPicture(drawing: Drawing, name: String) {
+        val pictures = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        pictures.mkdirs()
+        check(pictures.isDirectory)
+        var suffix = 0
+        val file = generateSequence {
+            val label = if (suffix == 0) name else "$name ($suffix)"
+            suffix++
+            File(pictures, "$label.png")
+        }.first { it.createNewFile() }
+        try {
+            writePng(drawing, file::outputStream)
+        } catch (failure: Throwable) {
+            file.delete()
+            throw failure
+        }
+        MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf("image/png"), null)
+    }
+
+    private fun writePng(drawing: Drawing, open: () -> OutputStream) {
         val bitmap = DrawingRenderer().bitmap(drawing, maxOf(drawing.width, drawing.height))
         try {
-            val stream = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Cannot open export")
-            stream.use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            open().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         } finally {
             bitmap.recycle()
         }
@@ -220,7 +323,7 @@ internal class ProjectStore(private val context: Context) {
 
     companion object {
         private const val MAGIC = 0x4c534b31
-        private const val FORMAT_VERSION = 2
+        private const val FORMAT_VERSION = 3
         private const val EXTENSION = ".lsk"
         private const val MAX_IMAGE_SIDE = 1800
         private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024

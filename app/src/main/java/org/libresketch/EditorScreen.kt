@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package org.libresketch
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -23,6 +24,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -37,31 +40,41 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHostState) {
+internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHostState, exportPicture: (String) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var layers by rememberSaveable { mutableStateOf(false) }
     var colorPicker by rememberSaveable { mutableStateOf(false) }
     var rename by rememberSaveable { mutableStateOf(false) }
     var clear by rememberSaveable { mutableStateOf(false) }
     var imageEditor by rememberSaveable { mutableStateOf(false) }
+    var gestureSettings by rememberSaveable { mutableStateOf(false) }
+    var focus by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var samplingColor by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var zoomReset by remember { mutableIntStateOf(0) }
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) {
-        it?.let(studio::export)
-    }
+    val window = LocalWindowInfo.current.containerSize
+    val sideTray = with(LocalDensity.current) { window.width >= 600.dp.roundToPx() } && window.width > window.height
     val import = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
         it?.let(studio::importImage)
     }
     val active = drawing.layers.firstOrNull { it.id == studio.activeLayer }
     val border = MaterialTheme.colorScheme.outline.toArgb()
+    BackHandler(focus || samplingColor) {
+        if (samplingColor) samplingColor = false else focus = false
+    }
 
     Scaffold(
         topBar = {
-            TopAppBar(
+            if (!focus) TopAppBar(
                 title = { Text(drawing.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = { TextButton(onClick = studio::back) { Text("Library") } },
                 actions = {
+                    EditorToolHint("Hide tools") {
+                        IconButton(onClick = { focus = true }) {
+                            Icon(painterResource(R.drawable.ic_focus), "Hide tools")
+                        }
+                    }
                     Box {
-                        TextButton(onClick = { menu = true }) { Text("Options") }
+                        EditorCommandIcon(R.drawable.ic_more, "Options", { menu = true })
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Rename drawing") }, onClick = { menu = false; rename = true })
                             DropdownMenuItem(text = { Text("Import image") }, onClick = { menu = false; import.launch("image/*") },
@@ -70,9 +83,10 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                                 enabled = active?.image != null)
                             DropdownMenuItem(text = { Text("Export PNG") }, onClick = {
                                 menu = false
-                                export.launch(exportFilename(drawing.title))
+                                exportPicture(drawing.id)
                             })
                             DropdownMenuItem(text = { Text("Fit canvas") }, onClick = { menu = false; zoomReset++ })
+                            DropdownMenuItem(text = { Text("Canvas gestures") }, onClick = { menu = false; gestureSettings = true })
                             DropdownMenuItem(text = { Text("Clear current layer") }, onClick = { menu = false; clear = true })
                         }
                     }
@@ -82,12 +96,12 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
         snackbarHost = { SnackbarHost(snackbar) },
     ) { insets ->
         Column(Modifier.padding(insets).fillMaxSize()) {
-            Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            if (!focus) Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = studio::undo, enabled = studio.canUndo) { Text("Undo") }
-                    TextButton(onClick = studio::redo, enabled = studio.canRedo) { Text("Redo") }
-                    TextButton(onClick = { layers = true }) { Text("Layers · ${drawing.layers.size}") }
+                    EditorCommandIcon(R.drawable.ic_undo, "Undo", studio::undo, enabled = studio.canUndo)
+                    EditorCommandIcon(R.drawable.ic_redo, "Redo", studio::redo, enabled = studio.canRedo)
+                    EditorCommandIcon(R.drawable.ic_layers, "Layers", { layers = true })
                     if (studio.saveFailed) TextButton(onClick = studio::retrySave) { Text("Retry save") }
                     else Text(if (studio.saving) "Saving…" else "Saved on device",
                         modifier = Modifier.padding(horizontal = 6.dp),
@@ -95,7 +109,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
                 val paper: @Composable (Modifier) -> Unit = { modifier ->
                     Box(
                         modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(12.dp),
@@ -108,33 +122,62 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                                 update = {
                                     it.bind(drawing, studio.activeLayer, border)
                                     it.brush = studio.brush
+                                    it.historyTaps = studio.historyTaps
                                     it.onStroke = studio::stroke
+                                    it.onUndo = studio::undo
+                                    it.onRedo = studio::redo
+                                    it.samplingColor = samplingColor
+                                    it.onColorSampled = { color ->
+                                        val tool = if (studio.brush.tool == Tool.Eraser) Tool.Pen else studio.brush.tool
+                                        studio.brush = studio.brush.copy(tool = tool, color = color)
+                                        samplingColor = false
+                                    }
                                 },
                             )
                         }
-                        if (active?.visible == false) Surface(
+                        if (focus) EditorToolHint("Show tools", Modifier.align(Alignment.BottomEnd)) {
+                            FilledTonalIconButton(onClick = { focus = false }) {
+                                Icon(painterResource(R.drawable.ic_exit_focus), "Show tools")
+                            }
+                        }
+                        if (samplingColor) Surface(
+                            Modifier.align(Alignment.TopCenter),
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        ) {
+                            Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Tap the canvas to pick a color", style = MaterialTheme.typography.labelLarge)
+                                TextButton(onClick = { samplingColor = false }) { Text("Cancel") }
+                            }
+                        } else if (active?.visible == false) Surface(
                             Modifier.align(Alignment.TopCenter), shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.secondaryContainer,
                             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         ) { Text("Current layer is hidden", Modifier.padding(10.dp)) }
                     }
                 }
-                if (maxWidth >= 600.dp && maxHeight < 540.dp) {
+                if (sideTray) {
                     Row(Modifier.fillMaxSize()) {
                         paper(Modifier.weight(1f).fillMaxHeight())
-                        Box(Modifier.width(292.dp)) { BrushTray(studio) { colorPicker = true } }
+                        if (!focus) Box(Modifier.width(292.dp)) {
+                            BrushTray(studio, { colorPicker = true }, samplingColor, { samplingColor = !samplingColor })
+                        }
                     }
                 } else {
                     Column(Modifier.fillMaxSize()) {
                         paper(Modifier.weight(1f).fillMaxWidth())
-                        BrushTray(studio) { colorPicker = true }
+                        if (!focus) BrushTray(studio, { colorPicker = true }, samplingColor, { samplingColor = !samplingColor })
                     }
                 }
             }
         }
     }
     if (layers) ModalBottomSheet(onDismissRequest = { layers = false }) {
-        LayerPanel(studio, drawing) {
+        LayerPanel(studio, drawing, importImage = {
+            layers = false
+            import.launch("image/*")
+        }) {
             layers = false
             imageEditor = true
         }
@@ -155,6 +198,24 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
     }
     if (clear) ConfirmDialog("Clear current layer?", "You can undo this while editing.", "Clear",
         { clear = false }, { studio.clearLayer(); clear = false })
+    if (gestureSettings) AlertDialog(
+        onDismissRequest = { gestureSettings = false },
+        title = { Text("Canvas gestures") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Use two fingers to pan, pinch to zoom, or twist to rotate.")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("History taps", style = MaterialTheme.typography.titleSmall)
+                        Text("Tap with two fingers to undo or three to redo.", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Switch(checked = studio.historyTaps, onCheckedChange = studio::setHistoryTapPreference,
+                        modifier = Modifier.semantics { contentDescription = "History taps" })
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { gestureSettings = false }) { Text("Done") } },
+    )
 }
 
 private val swatches = listOf(
@@ -165,18 +226,34 @@ private val swatches = listOf(
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun BrushTray(studio: Studio, chooseColor: () -> Unit) {
+private fun EditorToolHint(label: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+        modifier = modifier,
+        content = content,
+    )
+}
+
+@Composable
+private fun EditorCommandIcon(icon: Int, label: String, onClick: () -> Unit, enabled: Boolean = true) {
+    EditorToolHint(label) {
+        IconButton(onClick = onClick, enabled = enabled) {
+            Icon(painterResource(icon), label)
+        }
+    }
+}
+
+@Composable
+private fun BrushTray(studio: Studio, chooseColor: () -> Unit, samplingColor: Boolean, sampleColor: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Surface(color = scheme.surface) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Tool.entries.forEach { tool ->
-                    TooltipBox(
-                        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                        tooltip = { PlainTooltip { Text(tool.name) } },
-                        state = rememberTooltipState(),
-                    ) {
+                    EditorToolHint(tool.name) {
                         val icon = when (tool) {
                             Tool.Pen -> R.drawable.ic_pen
                             Tool.Marker -> R.drawable.ic_marker
@@ -185,10 +262,20 @@ private fun BrushTray(studio: Studio, chooseColor: () -> Unit) {
                         FilledTonalIconToggleButton(
                             checked = studio.brush.tool == tool,
                             onCheckedChange = { studio.brush = studio.brush.copy(tool = tool) },
-                        ) { Icon(painterResource(icon), contentDescription = tool.name) }
+                        ) { Icon(painterResource(icon), contentDescription = tool.name, modifier = Modifier.size(26.dp)) }
                     }
                 }
-                TextButton(onClick = chooseColor) { Text("Color") }
+                EditorToolHint("Brush color") {
+                    FilledTonalIconButton(onClick = chooseColor, modifier = Modifier.semantics { contentDescription = "Brush color" }) {
+                        Box(Modifier.size(22.dp).background(Color(studio.brush.color), CircleShape)
+                            .border(1.dp, scheme.outline, CircleShape))
+                    }
+                }
+                EditorToolHint("Sample canvas color") {
+                    FilledTonalIconToggleButton(checked = samplingColor, onCheckedChange = { sampleColor() }) {
+                        Icon(painterResource(R.drawable.ic_eyedropper), "Sample canvas color")
+                    }
+                }
             }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -223,7 +310,7 @@ private fun BrushTray(studio: Studio, chooseColor: () -> Unit) {
 }
 
 @Composable
-private fun LayerPanel(studio: Studio, drawing: Drawing, editImage: () -> Unit) {
+private fun LayerPanel(studio: Studio, drawing: Drawing, importImage: () -> Unit, editImage: () -> Unit) {
     var renameId by rememberSaveable { mutableStateOf<String?>(null) }
     val active = drawing.layers.firstOrNull { it.id == studio.activeLayer }
     val index = drawing.layers.indexOf(active)
@@ -233,8 +320,11 @@ private fun LayerPanel(studio: Studio, drawing: Drawing, editImage: () -> Unit) 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("Layers", style = MaterialTheme.typography.headlineSmall)
-                FilledTonalButton(onClick = { studio.addLayer() }, enabled = drawing.layers.size < MAX_LAYERS) {
-                    Text("Add layer")
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = importImage, enabled = drawing.layers.size < MAX_LAYERS) { Text("Import") }
+                    FilledTonalButton(onClick = { studio.addLayer() }, enabled = drawing.layers.size < MAX_LAYERS) {
+                        Text("Add layer")
+                    }
                 }
             }
             LayerStack(studio, drawing.layers.asReversed(), stackHeight)
