@@ -2,6 +2,7 @@
 package org.libresketch
 
 import android.graphics.Bitmap
+import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
@@ -29,6 +30,10 @@ internal fun validCanvasSize(width: Int, height: Int): Boolean =
 internal fun newId(): String = UUID.randomUUID().toString()
 
 internal enum class Tool { Pen, Marker, Eraser }
+internal enum class LayerBlend(val mode: PorterDuff.Mode?) {
+    Normal(null), Multiply(null), Screen(PorterDuff.Mode.SCREEN), Add(PorterDuff.Mode.ADD);
+    val supported: Boolean get() = this != Multiply || Build.VERSION.SDK_INT >= 29
+}
 
 internal data class Brush(val tool: Tool = Tool.Pen, val color: Int = Color.rgb(45, 54, 60), val width: Float = 12f)
 internal data class Point(val x: Float, val y: Float, val pressure: Float = 1f)
@@ -42,6 +47,8 @@ internal data class Layer(
     val image: Bitmap? = null,
     val strokes: List<Stroke> = emptyList(),
     val placement: ImagePlacement = ImagePlacement(),
+    val locked: Boolean = false,
+    val blend: LayerBlend = LayerBlend.Normal,
 )
 
 internal data class Drawing(
@@ -63,6 +70,8 @@ internal class DrawingRenderer(interactive: Boolean = false) {
     private val partialErase = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
     private val erasePaint = Paint()
     private val strokeBounds = RectF()
+    private val composite = Paint()
+    private val legacyBlend = LayerBlend.entries.associateWith { it.mode?.let(::PorterDuffXfermode) }
     private val hardware = if (interactive && Build.VERSION.SDK_INT >= 29) HardwareLayers() else null
 
     fun draw(canvas: Canvas, drawing: Drawing, activeLayer: String? = null, preview: Stroke? = null) {
@@ -73,11 +82,20 @@ internal class DrawingRenderer(interactive: Boolean = false) {
         for (layer in drawing.layers) {
             if (!layer.visible || layer.opacity <= 0f) continue
             val pending = preview.takeIf { layer.id == activeLayer }
-            val isolated = layer.opacity < 1f || pending?.brush?.tool == Tool.Eraser ||
+            val isolated = layer.blend != LayerBlend.Normal || layer.opacity < 1f ||
+                pending?.brush?.tool == Tool.Eraser ||
                 (hardware == null || !canvas.isHardwareAccelerated) && hasEraser(layer)
             val checkpoint = if (isolated) {
-                canvas.saveLayerAlpha(0f, 0f, drawing.width.toFloat(), drawing.height.toFloat(),
-                    (layer.opacity * 255).toInt())
+                composite.alpha = (layer.opacity * 255).toInt()
+                if (Build.VERSION.SDK_INT >= 29) {
+                    composite.blendMode = when (layer.blend) {
+                        LayerBlend.Normal -> null
+                        LayerBlend.Multiply -> BlendMode.MULTIPLY
+                        LayerBlend.Screen -> BlendMode.SCREEN
+                        LayerBlend.Add -> BlendMode.PLUS
+                    }
+                } else composite.xfermode = legacyBlend.getValue(layer.blend)
+                canvas.saveLayer(0f, 0f, drawing.width.toFloat(), drawing.height.toFloat(), composite)
             } else {
                 canvas.save()
             }

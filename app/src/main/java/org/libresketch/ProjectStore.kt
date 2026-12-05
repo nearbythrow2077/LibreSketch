@@ -57,6 +57,9 @@ internal class ProjectStore(private val context: Context) {
                 require(bitmap != null)
                 readPlacement(input, version)
             } else ImagePlacement()
+            val locked = version >= 4 && input.readBoolean()
+            val blend = if (version >= 4) LayerBlend.entries[input.readUnsignedByte().bounded(0, LayerBlend.entries.lastIndex)]
+            else LayerBlend.Normal
             val strokes = List(input.readInt().bounded(0, MAX_LAYER_STROKES)) {
                 val tool = Tool.entries[input.readUnsignedByte().bounded(0, Tool.entries.lastIndex)]
                 val brush = Brush(tool, input.readInt(), input.readFloat().also { require(it in 1f..200f) })
@@ -67,7 +70,7 @@ internal class ProjectStore(private val context: Context) {
                         input.readFloat().also { require(it in 0.15f..1f) })
                 })
             }
-            Layer(layerId, name, visible, opacity, bitmap, strokes, placement)
+            Layer(layerId, name, visible, opacity, bitmap, strokes, placement, locked, blend)
         }
         require(input.read() == -1)
         Drawing(id, summary.title, summary.modified, summary.width, summary.height, paper, layers)
@@ -92,6 +95,7 @@ internal class ProjectStore(private val context: Context) {
     private fun writeDrawing(drawing: Drawing, output: DataOutputStream) {
         val imagePlacements = drawing.layers.filter { it.image != null }.map { it.placement }
         val version = when {
+            drawing.layers.any { it.locked || it.blend != LayerBlend.Normal || it.placement.flipped } -> 4
             imagePlacements.any { it.crop?.let { crop -> crop.inverted || crop.featherPx > 0 } == true } -> 3
             drawing.width > MAX_IMAGE_SIDE || drawing.height > MAX_IMAGE_SIDE ||
                 imagePlacements.any { it != ImagePlacement() } -> 2
@@ -120,6 +124,10 @@ internal class ProjectStore(private val context: Context) {
                 output.writeBoolean(edited)
                 if (edited) writePlacement(output, layer.placement, version)
             }
+            if (version >= 4) {
+                output.writeBoolean(layer.locked)
+                output.writeByte(layer.blend.ordinal)
+            }
             output.writeInt(layer.strokes.size)
             layer.strokes.forEach { stroke ->
                 output.writeByte(stroke.brush.tool.ordinal)
@@ -140,6 +148,7 @@ internal class ProjectStore(private val context: Context) {
         val y = input.readFloat().also { require(it in -4f..5f) }
         val scale = input.readFloat().also { require(it in 0.05f..20f) }
         val rotation = input.readFloat().also { require(it in -360f..360f) }
+        val flipped = version >= 4 && input.readBoolean()
         val crop = if (input.readBoolean()) {
             val shape = CropShape.entries[input.readUnsignedByte().bounded(0, CropShape.entries.lastIndex)]
             val range = if (shape == CropShape.Freeform) 3..MAX_CROP_POINTS else 2..2
@@ -151,7 +160,7 @@ internal class ProjectStore(private val context: Context) {
             val feather = if (version >= 3) input.readUnsignedByte().bounded(0, MAX_FEATHER_PX) else 0
             Crop(shape, points, inverted, feather)
         } else null
-        return ImagePlacement(x, y, scale, rotation, crop)
+        return ImagePlacement(x, y, scale, rotation, crop, flipped)
     }
 
     private fun writePlacement(output: DataOutputStream, placement: ImagePlacement, version: Int) {
@@ -159,6 +168,7 @@ internal class ProjectStore(private val context: Context) {
         output.writeFloat(placement.centerY)
         output.writeFloat(placement.scale)
         output.writeFloat(placement.rotation)
+        if (version >= 4) output.writeBoolean(placement.flipped)
         val crop = placement.crop
         output.writeBoolean(crop != null)
         if (crop != null) {
@@ -184,6 +194,8 @@ internal class ProjectStore(private val context: Context) {
         val renderer = DrawingRenderer()
         return renderer.bitmap(load(id), 256)
     }
+
+    fun preview(id: String): Bitmap = DrawingRenderer().bitmap(load(id), 1600)
 
     fun exportPng(drawing: Drawing, folder: Uri?) {
         val name = drawing.title.map { if (it.isISOControl() || it in "/\\:\"<>|?*") '_' else it }
@@ -323,7 +335,7 @@ internal class ProjectStore(private val context: Context) {
 
     companion object {
         private const val MAGIC = 0x4c534b31
-        private const val FORMAT_VERSION = 3
+        private const val FORMAT_VERSION = 4
         private const val EXTENSION = ".lsk"
         private const val MAX_IMAGE_SIDE = 1800
         private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024

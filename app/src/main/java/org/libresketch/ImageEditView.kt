@@ -16,6 +16,7 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sign
 
@@ -39,6 +40,8 @@ internal class ImageEditView(context: Context) : View(context) {
     private var pinch: Pair<Point, Point>? = null
     private var corner = false
     private var startCrop: Point? = null
+    private var fixedCropCorner: Point? = null
+    private var movingCrop = false
     private var gestureStart: ImagePlacement? = null
     private var candidate: Crop? = null
     var onChange: (ImagePlacement) -> Unit = {}
@@ -75,6 +78,15 @@ internal class ImageEditView(context: Context) : View(context) {
             cropMatrix.postTranslate(bounds.left, bounds.top)
             path.transform(cropMatrix)
             canvas.drawPath(path, guide)
+            if (crop.shape != CropShape.Freeform) {
+                val box = crop.bounds()
+                for (x in listOf(box.left, box.right)) for (y in listOf(box.top, box.bottom)) {
+                    val cx = bounds.left + x * bounds.width()
+                    val cy = bounds.top + y * bounds.height()
+                    canvas.drawCircle(cx, cy, 5f * density, pin)
+                    canvas.drawCircle(cx, cy, 5f * density, guide)
+                }
+            }
         } else {
             val scale = fit(drawing.width, drawing.height)
             val preview = drawing.copy(layers = drawing.layers.map {
@@ -117,7 +129,13 @@ internal class ImageEditView(context: Context) : View(context) {
         }
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             if (event.actionMasked == MotionEvent.ACTION_CANCEL) gestureStart?.let(::update)
-            else performClick()
+            else {
+                if (mode == ImageEditMode.Transform && placement.rotation != gestureStart?.rotation) {
+                    val angle = (placement.rotation / 90f).roundToInt() * 90f
+                    if (abs(placement.rotation - angle) <= 3f) update(placement.copy(rotation = angle % 360f))
+                }
+                performClick()
+            }
             clearGesture()
             parent.requestDisallowInterceptTouchEvent(false)
         }
@@ -131,7 +149,19 @@ internal class ImageEditView(context: Context) : View(context) {
         val current = normalPoint(event.x, event.y)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (!bounds.contains(event.x, event.y)) return
+                val oldCrop = placement.crop?.takeIf { it.shape == shape && shape != CropShape.Freeform }
+                oldCrop?.bounds()?.let { box ->
+                    for ((x, oppositeX) in listOf(box.left to box.right, box.right to box.left)) {
+                        for ((y, oppositeY) in listOf(box.top to box.bottom, box.bottom to box.top)) {
+                            if (hypot(event.x - bounds.left - x * bounds.width(),
+                                    event.y - bounds.top - y * bounds.height()) <= 18f * density) {
+                                fixedCropCorner = Point(oppositeX, oppositeY)
+                            }
+                        }
+                    }
+                    movingCrop = fixedCropCorner == null && box.contains(current.x, current.y)
+                }
+                if (fixedCropCorner == null && !bounds.contains(event.x, event.y)) return
                 startCrop = current
                 freeform.add(current)
             }
@@ -141,15 +171,21 @@ internal class ImageEditView(context: Context) : View(context) {
                 val points = if (shape == CropShape.Freeform) {
                     if (freeform.size < ProjectStore.MAX_CROP_POINTS && freeform.last() != current) freeform.add(current)
                     if (freeform.size >= 3) freeform.toList() else null
+                } else if (movingCrop && oldCrop != null) {
+                    val box = oldCrop.bounds()
+                    val dx = (current.x - first.x).coerceIn(-box.left, 1f - box.right)
+                    val dy = (current.y - first.y).coerceIn(-box.top, 1f - box.bottom)
+                    oldCrop.points.map { Point(it.x + dx, it.y + dy) }
                 } else {
+                    val anchor = fixedCropCorner ?: first
                     val last = if (shape == CropShape.Circle || shape == CropShape.Square) {
-                        val width = (current.x - first.x) * imageWidth
-                        val height = (current.y - first.y) * imageHeight
+                        val width = (current.x - anchor.x) * imageWidth
+                        val height = (current.y - anchor.y) * imageHeight
                         val side = min(abs(width), abs(height))
-                        Point((first.x + sign(width) * side / imageWidth).coerceIn(0f, 1f),
-                            (first.y + sign(height) * side / imageHeight).coerceIn(0f, 1f))
+                        Point((anchor.x + sign(width) * side / imageWidth).coerceIn(0f, 1f),
+                            (anchor.y + sign(height) * side / imageHeight).coerceIn(0f, 1f))
                     } else current
-                    listOf(first, last)
+                    listOf(anchor, last)
                 }
                 candidate = points?.let { Crop(shape, it, inverted = oldCrop?.inverted == true) }
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
@@ -227,6 +263,8 @@ internal class ImageEditView(context: Context) : View(context) {
         previous = null
         pinch = null
         startCrop = null
+        fixedCropCorner = null
+        movingCrop = false
         candidate = null
         gestureStart = null
         freeform.clear()
