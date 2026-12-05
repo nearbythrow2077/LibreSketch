@@ -2,12 +2,13 @@
 
 LibreSketch is an offline drawing studio for Android. Its Material 3 interface uses Everforest Light and Tokyo Night, with an appearance setting for either palette or the system preference.
 
-- Start a drawing from an aspect-ratio preset or enter a width and height in pixels. LibreSketch assigns a name automatically. Wide canvases request landscape on phones.
-- Draw with the pen or translucent marker, erase on the active layer, and adjust brush size. Pick a swatch, enter hex, or adjust RGB and alpha. Compatible styluses supply pressure.
-- Pinch to zoom, drag with two fingers to pan, or twist to rotate the canvas. Use **Options → Fit canvas** to reset it. Two- and three-finger taps undo and redo, and can be toggled under **Canvas gestures**.
-- Hide the toolbars for a larger canvas or use the eyedropper to pick a color from the drawing.
-- Add, rename, hide and adjust the opacity of layers. Drag a layer handle to change the stacking order.
-- Use **Options → Import image** to add an image layer. Choose **Edit image** to crop it with a shape or freeform outline, invert the selection, or feather its edge. Switch to **Transform** to move it, pinch and twist to change its size and angle, or drag a corner.
+- Start with a canvas preset, custom pixel dimensions, or a cropped photo. Swap the canvas dimensions in the size picker. LibreSketch assigns a name automatically, and wide canvases request landscape on phones.
+- Draw with the pen or marker and erase on the active layer. Brush settings preview the stroke and offer swatches, recent colors, an eyedropper, a spectrum, hex entry, and RGB and alpha sliders. Compatible styluses supply pressure.
+- Pinch to zoom, drag with two fingers to pan, or twist to rotate the canvas. Use **Options → Fit canvas** to reset it. Under **Canvas gestures**, enable two- and three-finger taps for undo and redo or turn off canvas rotation.
+- The editor moves its tool rails to the sides in landscape. Rails can slide away as a stroke approaches them on a zoomed canvas. Use the focus icon to hide both rails.
+- Add layers above the current layer. Drag a layer handle to reorder, or open the layer’s options to duplicate, lock, rename or change the blend mode. Opacity previews live and changes are undoable. Multiply blending requires Android 10 or later.
+- Use the image icon to import a layer and start placing it. Drag, pinch, twist, or use a corner handle to transform it. The crop tools support shapes, freeform outlines, inversion, and feathering.
+- Tap a library drawing to preview it. Swipe through projects and use **Edit drawing** to reopen one. The editor’s checkmark opens a fitted review with an export action.
 - Undo and redo edits in the current editing session. Drawings autosave to a private local library. Choose **Export PNG** from the editor or from a drawing's three-dot menu to save to Pictures. The library's Settings gear lets you select another default folder and change the theme.
 
 The app has no account requirement or internet permission. This initial version focuses on drawing and local files. It does not open Sony Sketch project containers or implement cloud sync and community features.

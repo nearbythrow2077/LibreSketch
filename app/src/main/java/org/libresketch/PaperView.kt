@@ -32,9 +32,14 @@ internal class PaperView(context: Context) : View(context) {
     private var rotation = 0f
     private var offsetX = 0f
     private var offsetY = 0f
+    private var strokeStartAxis = 0f
+    private var hiddenRails = 0
 
     var brush = Brush()
-    var historyTaps = true
+    var historyTaps = false
+    var rotateCanvas = true
+    var verticalRails = false
+    var reserveRailSpace = true
     var samplingColor = false
         set(value) {
             if (field == value) return
@@ -47,6 +52,7 @@ internal class PaperView(context: Context) : View(context) {
     var onUndo: () -> Unit = {}
     var onRedo: () -> Unit = {}
     var onColorSampled: (Int) -> Unit = {}
+    var onRailsHidden: (Int) -> Unit = {}
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
@@ -70,6 +76,14 @@ internal class PaperView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun viewportCenter(): Point {
+        val doc = drawing ?: return Point(0.5f, 0.5f)
+        if (updateViewport(doc) <= 0f) return Point(0.5f, 0.5f)
+        mapPoint(width / 2f, height / 2f)
+        return Point((coordinates[0] / doc.width).coerceIn(0f, 1f),
+            (coordinates[1] / doc.height).coerceIn(0f, 1f))
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val doc = drawing ?: return
@@ -89,10 +103,11 @@ internal class PaperView(context: Context) : View(context) {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             touch.start(event)
             clearStroke()
+            strokeStartAxis = if (verticalRails) event.x else event.y
             parent.requestDisallowInterceptTouchEvent(true)
             mapPoint(event.x, event.y)
             if (!samplingColor && paperBounds.contains(coordinates[0], coordinates[1]) &&
-                doc.layers.any { it.id == activeLayer && it.visible }) {
+                doc.layers.any { it.id == activeLayer && it.visible && !it.locked }) {
                 preview = Stroke(brush, points)
                 addPoint(event.x, event.y, event.pressure, event.getToolType(0))
             }
@@ -108,7 +123,10 @@ internal class PaperView(context: Context) : View(context) {
             MotionEvent.ACTION_POINTER_UP -> touch.pointerUp(event)
             MotionEvent.ACTION_MOVE -> {
                 touch.move(event) { from, to -> transformViewport(doc, from, to) }
-                if (touch.maxPointers == 1 && preview != null) appendMotion(event)
+                if (touch.maxPointers == 1 && preview != null) {
+                    appendMotion(event)
+                    updateRailVisibility(if (verticalRails) event.x else event.y)
+                }
             }
             MotionEvent.ACTION_UP -> {
                 val gesture = touch.tapCount(event)
@@ -171,12 +189,37 @@ internal class PaperView(context: Context) : View(context) {
     private fun clearStroke() {
         preview = null
         points.clear()
+        if (hiddenRails != 0) {
+            hiddenRails = 0
+            onRailsHidden(0)
+        }
+    }
+
+    private fun updateRailVisibility(position: Float) {
+        if (!reserveRailSpace) return
+        val extent = if (verticalRails) width else height
+        val railEdge = railInsetDp * displayDensity
+        val distance = 28f * displayDensity
+        val retreat = 86f * displayDensity
+        val movement = 14f * displayDensity
+        documentToView.mapRect(viewportBounds, paperBounds)
+        val start = if (verticalRails) viewportBounds.left else viewportBounds.top
+        val end = if (verticalRails) viewportBounds.right else viewportBounds.bottom
+        val nearStart = if (hiddenRails and 1 != 0) position < railEdge + retreat
+        else start < railEdge && position < railEdge + distance && strokeStartAxis - position > movement
+        val nearEnd = if (hiddenRails and 2 != 0) position > extent - railEdge - retreat
+        else end > extent - railEdge && position > extent - railEdge - distance && position - strokeStartAxis > movement
+        val hidden = (if (nearStart) 1 else 0) or (if (nearEnd) 2 else 0)
+        if (hidden != hiddenRails) {
+            hiddenRails = hidden
+            onRailsHidden(hidden)
+        }
     }
 
     private fun transformViewport(doc: Drawing, from: Pinch, to: Pinch) {
         val nextZoom = (zoom * to.length / from.length).coerceIn(1f, 6f)
         val ratio = nextZoom / zoom
-        val turn = to.angle - from.angle
+        val turn = if (rotateCanvas) to.angle - from.angle else 0f
         val x = (width / 2f + offsetX - from.x) * ratio
         val y = (height / 2f + offsetY - from.y) * ratio
         offsetX = to.x + x * cos(turn) - y * sin(turn) - width / 2f
@@ -193,7 +236,10 @@ internal class PaperView(context: Context) : View(context) {
     }
 
     private fun updateViewport(doc: Drawing): Float {
-        val scale = min(width.toFloat() / doc.width, height.toFloat() / doc.height) * zoom
+        val inset = if (reserveRailSpace) railInsetDp * displayDensity * 2f else 0f
+        val availableWidth = if (verticalRails) (width - inset).coerceAtLeast(width / 2f) else width.toFloat()
+        val availableHeight = if (verticalRails) height.toFloat() else (height - inset).coerceAtLeast(height / 2f)
+        val scale = min(availableWidth / doc.width, availableHeight / doc.height) * zoom
         if (scale <= 0f) return 0f
         paperBounds.set(0f, 0f, doc.width.toFloat(), doc.height.toFloat())
         documentToView.setTranslate(-paperBounds.centerX(), -paperBounds.centerY())
@@ -201,5 +247,9 @@ internal class PaperView(context: Context) : View(context) {
         documentToView.postRotate(rotation)
         documentToView.postTranslate(width / 2f + offsetX, height / 2f + offsetY)
         return if (documentToView.invert(viewToDocument)) scale else 0f
+    }
+
+    private companion object {
+        const val railInsetDp = 62f
     }
 }

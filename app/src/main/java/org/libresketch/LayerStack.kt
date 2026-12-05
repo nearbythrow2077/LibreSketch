@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package org.libresketch
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
@@ -11,6 +13,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -23,6 +26,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import kotlin.math.roundToInt
 
 private data class LayerDrag(val id: String, val start: Int, val offset: Float = 0f) {
@@ -30,7 +35,10 @@ private data class LayerDrag(val id: String, val start: Int, val offset: Float =
 }
 
 @Composable
-internal fun LayerStack(studio: Studio, layers: List<Layer>, maxHeight: Dp) {
+internal fun LayerStack(
+    studio: Studio, drawing: Drawing, maxHeight: Dp, editImage: () -> Unit, rename: (Layer) -> Unit,
+) {
+    val layers = drawing.layers.asReversed()
     val scroll = rememberScrollState()
     val stride = with(LocalDensity.current) { 58.dp.toPx() }
     var viewport by remember { mutableIntStateOf(0) }
@@ -60,6 +68,7 @@ internal fun LayerStack(studio: Studio, layers: List<Layer>, maxHeight: Dp) {
     ) {
         layers.forEachIndexed { index, layer ->
             key(layer.id) {
+                var options by remember { mutableStateOf(false) }
                 val moving = drag
                 val target = moving?.target(stride, layers.lastIndex)
                 val adjustment = when {
@@ -71,7 +80,9 @@ internal fun LayerStack(studio: Studio, layers: List<Layer>, maxHeight: Dp) {
                 }
                 val selected = layer.id == studio.activeLayer
                 Surface(
-                    onClick = { studio.selectLayer(layer.id) },
+                    onClick = {
+                        if (selected) options = true else studio.selectLayer(layer.id)
+                    },
                     modifier = Modifier.zIndex(if (moving?.id == layer.id) 1f else 0f)
                         .offset { IntOffset(0, adjustment.roundToInt()) },
                     shape = RoundedCornerShape(16.dp),
@@ -80,8 +91,10 @@ internal fun LayerStack(studio: Studio, layers: List<Layer>, maxHeight: Dp) {
                 ) {
                     Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(
-                            Modifier.size(48.dp).semantics { contentDescription = "Drag ${layer.name} to reorder" }
-                                .pointerInput(layer.id, stride) {
+                            Modifier.size(48.dp).semantics {
+                                contentDescription = if (layer.locked) "Locked layer" else "Drag ${layer.name} to reorder"
+                            }.pointerInput(layer.id, stride, layer.locked) {
+                                    if (layer.locked) return@pointerInput
                                     detectDragGestures(
                                         onDragStart = {
                                             val start = currentLayers.indexOfFirst { it.id == layer.id }
@@ -99,14 +112,77 @@ internal fun LayerStack(studio: Studio, layers: List<Layer>, maxHeight: Dp) {
                                 },
                             contentAlignment = Alignment.Center,
                         ) { Icon(painterResource(R.drawable.ic_drag), null) }
-                        RadioButton(selected, onClick = null, modifier = Modifier.padding(end = 8.dp))
-                        Text(layer.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        TextButton(onClick = { studio.toggleVisibility(layer.id) }) {
-                            Text(if (layer.visible) "Hide" else "Show")
+                        LayerThumbnail(studio, drawing, layer)
+                        Column(Modifier.weight(1f)) {
+                            Text(layer.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (layer.locked) Text("Locked", style = MaterialTheme.typography.labelSmall)
                         }
+                        IconButton(onClick = { studio.toggleVisibility(layer.id) }) {
+                            Icon(painterResource(if (layer.visible) R.drawable.ic_visible else R.drawable.ic_hidden),
+                                if (layer.visible) "Hide ${layer.name}" else "Show ${layer.name}")
+                        }
+                        LayerOptions(studio, layer, index, layers.size, options, { options = it }, editImage, { rename(layer) })
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun LayerThumbnail(studio: Studio, drawing: Drawing, layer: Layer) {
+    val thumbnail by produceState<Bitmap?>(null, layer.strokes, layer.image, layer.placement) {
+        value = suspendCoroutine { continuation ->
+            studio.previewLayer(drawing, layer) { continuation.resume(it) }
+        }
+    }
+    Surface(Modifier.padding(end = 8.dp).size(34.dp), shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surface) {
+        thumbnail?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize().padding(2.dp)) }
+    }
+}
+
+@Composable
+private fun LayerOptions(
+    studio: Studio, layer: Layer, index: Int, count: Int, open: Boolean, show: (Boolean) -> Unit,
+    editImage: () -> Unit, rename: () -> Unit,
+) {
+    var blending by remember { mutableStateOf(false) }
+    var clearing by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { studio.selectLayer(layer.id); show(true) }) {
+            Icon(painterResource(R.drawable.ic_more), "Options for ${layer.name}")
+        }
+        DropdownMenu(open, { show(false) }) {
+            if (layer.image != null) DropdownMenuItem(text = { Text("Edit image") },
+                onClick = { show(false); editImage() }, enabled = !layer.locked)
+            DropdownMenuItem(text = { Text("Rename") }, onClick = { show(false); rename() })
+            DropdownMenuItem(text = { Text("Duplicate") }, onClick = { show(false); studio.duplicateLayer(layer.id) },
+                enabled = count < MAX_LAYERS)
+            DropdownMenuItem(text = { Text(if (layer.locked) "Unlock layer" else "Lock layer") },
+                onClick = { show(false); studio.toggleLock(layer.id) })
+            DropdownMenuItem(text = { Text("Blend mode · ${layer.blend.name}") },
+                onClick = { show(false); blending = true }, enabled = !layer.locked)
+            DropdownMenuItem(text = { Text("Move up") }, enabled = !layer.locked && index > 0,
+                onClick = { show(false); studio.moveLayer(layer.id, 1) })
+            DropdownMenuItem(text = { Text("Move down") }, enabled = !layer.locked && index < count - 1,
+                onClick = { show(false); studio.moveLayer(layer.id, -1) })
+            DropdownMenuItem(text = { Text("Clear layer") }, enabled = !layer.locked,
+                onClick = { show(false); clearing = true })
+            DropdownMenuItem(text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                enabled = !layer.locked && count > 1, onClick = { show(false); studio.removeLayer(layer.id) })
+        }
+        DropdownMenu(blending, { blending = false }) {
+            LayerBlend.entries.forEach { mode ->
+                DropdownMenuItem(text = { Text(mode.name) }, enabled = mode.supported, onClick = {
+                    studio.blend(layer.id, mode)
+                    blending = false
+                }, leadingIcon = {
+                    if (mode == layer.blend) Icon(painterResource(R.drawable.ic_done), "Selected")
+                })
+            }
+        }
+    }
+    if (clearing) ConfirmDialog("Clear ${layer.name}?", "You can undo this while editing.", "Clear",
+        { clearing = false }, { studio.clearLayer(layer.id); clearing = false })
 }

@@ -12,8 +12,8 @@ android {
         applicationId = "org.libresketch"
         minSdk = 28
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.2.0"
+        versionCode = 4
+        versionName = "0.3.0"
     }
 
     buildFeatures { compose = true }

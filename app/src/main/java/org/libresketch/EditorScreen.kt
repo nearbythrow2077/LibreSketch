@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package org.libresketch
 
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -23,8 +34,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush as ColorGradient
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -34,162 +50,187 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import androidx.compose.ui.viewinterop.AndroidView
 import java.util.Locale
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHostState, exportPicture: (String) -> Unit) {
-    var menu by remember { mutableStateOf(false) }
     var layers by rememberSaveable { mutableStateOf(false) }
+    var brushPanel by rememberSaveable { mutableStateOf(false) }
     var colorPicker by rememberSaveable { mutableStateOf(false) }
     var rename by rememberSaveable { mutableStateOf(false) }
     var clear by rememberSaveable { mutableStateOf(false) }
-    var imageEditor by rememberSaveable { mutableStateOf(false) }
+    var imageEditorId by rememberSaveable { mutableStateOf<String?>(null) }
+    var imageEditorMode by rememberSaveable { mutableStateOf(ImageEditMode.Crop) }
     var gestureSettings by rememberSaveable { mutableStateOf(false) }
+    var review by rememberSaveable { mutableStateOf(false) }
     var focus by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var samplingColor by rememberSaveable(drawing.id) { mutableStateOf(false) }
-    var zoomReset by remember { mutableIntStateOf(0) }
+    var hiddenRails by remember { mutableIntStateOf(0) }
+    var paper by remember { mutableStateOf<PaperView?>(null) }
     val window = LocalWindowInfo.current.containerSize
-    val sideTray = with(LocalDensity.current) { window.width >= 600.dp.roundToPx() } && window.width > window.height
-    val import = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
-        it?.let(studio::importImage)
+    val sideRails = with(LocalDensity.current) { window.width > 360.dp.roundToPx() } && window.width > window.height
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val swapSides = sideRails && rtl
+    val commandMask = if (swapSides) 2 else 1
+    val brushMask = if (swapSides) 1 else 2
+    val import = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val center = paper?.viewportCenter() ?: Point(0.5f, 0.5f)
+        uri?.let { studio.importImage(it, center) }
     }
     val active = drawing.layers.firstOrNull { it.id == studio.activeLayer }
     val border = MaterialTheme.colorScheme.outline.toArgb()
-    BackHandler(focus || samplingColor) {
-        if (samplingColor) samplingColor = false else focus = false
+    val editImage: () -> Unit = {
+        imageEditorMode = ImageEditMode.Crop
+        imageEditorId = active?.id
+        layers = false
+    }
+    val addPhoto: () -> Unit = {
+        layers = false
+        brushPanel = false
+        import.launch("image/*")
+    }
+    val closeLayers: () -> Unit = {
+        studio.cancelOpacityPreview()
+        layers = false
     }
 
-    Scaffold(
-        topBar = {
-            if (!focus) TopAppBar(
-                title = { Text(drawing.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = { TextButton(onClick = studio::back) { Text("Library") } },
-                actions = {
-                    EditorToolHint("Hide tools") {
-                        IconButton(onClick = { focus = true }) {
-                            Icon(painterResource(R.drawable.ic_focus), "Hide tools")
-                        }
+    LaunchedEffect(studio.imageToPlace) {
+        studio.imageToPlace?.let {
+            imageEditorMode = ImageEditMode.Transform
+            imageEditorId = it
+            studio.placeImportedImage()
+        }
+    }
+
+    BackHandler(review || focus || samplingColor || layers || brushPanel) {
+        when {
+            review -> review = false
+            samplingColor -> samplingColor = false
+            layers -> closeLayers()
+            brushPanel -> brushPanel = false
+            else -> focus = false
+        }
+    }
+
+    if (review) {
+        DrawingReview(studio, drawing, snackbar, { review = false }) { exportPicture(drawing.id) }
+    } else Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { insets ->
+        BoxWithConstraints(Modifier.fillMaxSize().padding(insets).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
+            val displayed = studio.opacityPreview?.let { (id, value) ->
+                drawing.copy(layers = drawing.layers.map { if (it.id == id) it.copy(opacity = value) else it })
+            } ?: drawing
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context -> PaperView(context).also { paper = it } },
+                update = {
+                    it.brush = studio.brush
+                    it.historyTaps = studio.historyTaps
+                    it.rotateCanvas = studio.canvasRotation
+                    it.verticalRails = sideRails
+                    it.reserveRailSpace = !focus
+                    it.samplingColor = samplingColor
+                    it.onStroke = studio::stroke
+                    it.onUndo = studio::undo
+                    it.onRedo = studio::redo
+                    it.onColorSampled = { color ->
+                        studio.selectColor(color)
+                        samplingColor = false
                     }
-                    Box {
-                        EditorCommandIcon(R.drawable.ic_more, "Options", { menu = true })
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            DropdownMenuItem(text = { Text("Rename drawing") }, onClick = { menu = false; rename = true })
-                            DropdownMenuItem(text = { Text("Import image") }, onClick = { menu = false; import.launch("image/*") },
-                                enabled = drawing.layers.size < MAX_LAYERS)
-                            DropdownMenuItem(text = { Text("Edit selected image") }, onClick = { menu = false; imageEditor = true },
-                                enabled = active?.image != null)
-                            DropdownMenuItem(text = { Text("Export PNG") }, onClick = {
-                                menu = false
-                                exportPicture(drawing.id)
-                            })
-                            DropdownMenuItem(text = { Text("Fit canvas") }, onClick = { menu = false; zoomReset++ })
-                            DropdownMenuItem(text = { Text("Canvas gestures") }, onClick = { menu = false; gestureSettings = true })
-                            DropdownMenuItem(text = { Text("Clear current layer") }, onClick = { menu = false; clear = true })
-                        }
-                    }
+                    it.onRailsHidden = { hidden -> hiddenRails = hidden }
+                    it.bind(displayed, studio.activeLayer, border)
                 },
             )
-        },
-        snackbarHost = { SnackbarHost(snackbar) },
-    ) { insets ->
-        Column(Modifier.padding(insets).fillMaxSize()) {
-            if (!focus) Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    EditorCommandIcon(R.drawable.ic_undo, "Undo", studio::undo, enabled = studio.canUndo)
-                    EditorCommandIcon(R.drawable.ic_redo, "Redo", studio::redo, enabled = studio.canRedo)
-                    EditorCommandIcon(R.drawable.ic_layers, "Layers", { layers = true })
+
+            EditorRail(!focus && !samplingColor && hiddenRails and commandMask == 0,
+                sideRails, first = true, if (sideRails) Modifier.align(Alignment.CenterStart) else Modifier.align(Alignment.TopCenter)) {
+                EditorCommandIcon(R.drawable.ic_done, "Review drawing", { closeLayers(); brushPanel = false; review = true })
+                EditorCommandIcon(R.drawable.ic_undo, "Undo", studio::undo, enabled = studio.canUndo)
+                EditorCommandIcon(R.drawable.ic_redo, "Redo", studio::redo, enabled = studio.canRedo)
+                EditorToolHint("Layers") {
+                    IconToggleButton(checked = layers, onCheckedChange = { open ->
+                        if (open) { brushPanel = false; layers = true } else closeLayers()
+                    }) { Icon(painterResource(R.drawable.ic_layers), "Layers") }
+                }
+                EditorCommandIcon(R.drawable.ic_focus, "Hide tools", { closeLayers(); brushPanel = false; focus = true })
+                EditorMenu(active, drawing.layers.size < MAX_LAYERS, studio::back, { rename = true },
+                    addPhoto, editImage, { exportPicture(drawing.id) }, { paper?.resetViewport() },
+                    { gestureSettings = true }, { clear = true })
+            }
+            EditorRail(!focus && !samplingColor && hiddenRails and brushMask == 0,
+                sideRails, first = false, if (sideRails) Modifier.align(Alignment.CenterEnd) else Modifier.align(Alignment.BottomCenter)) {
+                BrushTools(studio)
+                EditorToolHint("Brush settings") {
+                    IconToggleButton(checked = brushPanel, onCheckedChange = { open ->
+                        closeLayers()
+                        brushPanel = open
+                    }) { Icon(painterResource(R.drawable.ic_brush_settings), "Brush settings") }
+                }
+                EditorCommandIcon(R.drawable.ic_image, "Import image", addPhoto, drawing.layers.size < MAX_LAYERS)
+            }
+
+            val panelAlignment = if (sideRails) Alignment.CenterEnd else Alignment.BottomCenter
+            val panelSpace = if (sideRails) Modifier.padding(horizontal = 66.dp)
+                else Modifier.padding(start = 12.dp, end = 12.dp, bottom = 64.dp, top = 64.dp)
+            val panelWidth = if (sideRails) 350.dp else 440.dp
+            val panelHeight = (maxHeight - if (sideRails) 16.dp else 128.dp).coerceAtLeast(56.dp)
+            if (layers || brushPanel) {
+                Surface(
+                    Modifier.align(panelAlignment).then(panelSpace).widthIn(max = panelWidth).fillMaxWidth()
+                        .heightIn(max = panelHeight),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shadowElevation = 6.dp,
+                ) {
+                    if (layers) {
+                        LayerPanel(studio, drawing, addPhoto, editImage, closeLayers,
+                            stackHeight = (panelHeight - 112.dp).coerceIn(52.dp, 265.dp))
+                    } else BrushPanel(studio, { colorPicker = true }, {
+                        brushPanel = false
+                        samplingColor = true
+                    }, { brushPanel = false })
+                }
+            }
+
+            if (focus && !samplingColor) EditorToolHint("Show tools", Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
+                FilledTonalIconButton(onClick = { focus = false }) {
+                    Icon(painterResource(R.drawable.ic_exit_focus), "Show tools")
+                }
+            }
+            if (samplingColor) Surface(
+                Modifier.align(Alignment.TopCenter).padding(12.dp),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+            ) {
+                Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Tap the canvas to pick a color", style = MaterialTheme.typography.labelLarge)
+                    TextButton(onClick = { samplingColor = false }) { Text("Cancel") }
+                }
+            } else if (studio.saveFailed || active?.visible == false || active?.locked == true) {
+                Surface(
+                    Modifier.align(Alignment.TopCenter).padding(top = if (sideRails || focus) 12.dp else 64.dp),
+                    shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
                     if (studio.saveFailed) TextButton(onClick = studio::retrySave) { Text("Retry save") }
-                    else Text(if (studio.saving) "Saving…" else "Saved on device",
-                        modifier = Modifier.padding(horizontal = 6.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                val paper: @Composable (Modifier) -> Unit = { modifier ->
-                    Box(
-                        modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(12.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        key(zoomReset) {
-                            AndroidView(
-                                modifier = Modifier.fillMaxSize(),
-                                factory = { PaperView(it) },
-                                update = {
-                                    it.bind(drawing, studio.activeLayer, border)
-                                    it.brush = studio.brush
-                                    it.historyTaps = studio.historyTaps
-                                    it.onStroke = studio::stroke
-                                    it.onUndo = studio::undo
-                                    it.onRedo = studio::redo
-                                    it.samplingColor = samplingColor
-                                    it.onColorSampled = { color ->
-                                        val tool = if (studio.brush.tool == Tool.Eraser) Tool.Pen else studio.brush.tool
-                                        studio.brush = studio.brush.copy(tool = tool, color = color)
-                                        samplingColor = false
-                                    }
-                                },
-                            )
-                        }
-                        if (focus) EditorToolHint("Show tools", Modifier.align(Alignment.BottomEnd)) {
-                            FilledTonalIconButton(onClick = { focus = false }) {
-                                Icon(painterResource(R.drawable.ic_exit_focus), "Show tools")
-                            }
-                        }
-                        if (samplingColor) Surface(
-                            Modifier.align(Alignment.TopCenter),
-                            shape = MaterialTheme.shapes.large,
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                        ) {
-                            Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("Tap the canvas to pick a color", style = MaterialTheme.typography.labelLarge)
-                                TextButton(onClick = { samplingColor = false }) { Text("Cancel") }
-                            }
-                        } else if (active?.visible == false) Surface(
-                            Modifier.align(Alignment.TopCenter), shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        ) { Text("Current layer is hidden", Modifier.padding(10.dp)) }
-                    }
-                }
-                if (sideTray) {
-                    Row(Modifier.fillMaxSize()) {
-                        paper(Modifier.weight(1f).fillMaxHeight())
-                        if (!focus) Box(Modifier.width(292.dp)) {
-                            BrushTray(studio, { colorPicker = true }, samplingColor, { samplingColor = !samplingColor })
-                        }
-                    }
-                } else {
-                    Column(Modifier.fillMaxSize()) {
-                        paper(Modifier.weight(1f).fillMaxWidth())
-                        if (!focus) BrushTray(studio, { colorPicker = true }, samplingColor, { samplingColor = !samplingColor })
-                    }
+                    else Text(if (active?.locked == true) "Current layer is locked" else "Current layer is hidden",
+                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
     }
-    if (layers) ModalBottomSheet(onDismissRequest = { layers = false }) {
-        LayerPanel(studio, drawing, importImage = {
-            layers = false
-            import.launch("image/*")
-        }) {
-            layers = false
-            imageEditor = true
-        }
-    }
-    if (imageEditor && active?.image != null) {
-        ImageLayerEditor(drawing, active, dismiss = { imageEditor = false }) {
-            studio.placeImage(active.id, it)
-            imageEditor = false
+    drawing.layers.firstOrNull { it.id == imageEditorId && it.image != null && !it.locked }?.let { image ->
+        ImageLayerEditor(drawing, image, dismiss = { imageEditorId = null }, initialMode = imageEditorMode) {
+            studio.placeImage(image.id, it)
+            imageEditorId = null
         }
     }
     if (colorPicker) ColorDialog(studio.brush.color, { colorPicker = false }) {
-        studio.brush = studio.brush.copy(color = it)
+        studio.selectColor(it)
         colorPicker = false
     }
     if (rename) NameDialog("Rename drawing", drawing.title, { rename = false }) {
@@ -203,19 +244,96 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
         title = { Text("Canvas gestures") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Use two fingers to pan, pinch to zoom, or twist to rotate.")
+                Text("Use two fingers to pan or pinch to zoom.")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Twist to rotate the canvas", Modifier.weight(1f))
+                    Switch(studio.canvasRotation, studio::setCanvasRotationPreference,
+                        modifier = Modifier.semantics { contentDescription = "Canvas rotation" })
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("History taps", style = MaterialTheme.typography.titleSmall)
                         Text("Tap with two fingers to undo or three to redo.", style = MaterialTheme.typography.bodyMedium)
                     }
-                    Switch(checked = studio.historyTaps, onCheckedChange = studio::setHistoryTapPreference,
+                    Switch(studio.historyTaps, studio::setHistoryTapPreference,
                         modifier = Modifier.semantics { contentDescription = "History taps" })
                 }
             }
         },
         confirmButton = { TextButton(onClick = { gestureSettings = false }) { Text("Done") } },
     )
+}
+
+@Composable
+private fun EditorRail(
+    visible: Boolean, vertical: Boolean, first: Boolean, modifier: Modifier, controls: @Composable () -> Unit,
+) {
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val sign = if (first != (vertical && rtl)) -1 else 1
+    AnimatedVisibility(visible, modifier.padding(6.dp),
+        enter = if (vertical) slideInHorizontally { sign * it } + fadeIn() else slideInVertically { sign * it } + fadeIn(),
+        exit = if (vertical) slideOutHorizontally { sign * it } + fadeOut() else slideOutVertically { sign * it } + fadeOut()) {
+        Surface(
+            shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainer,
+            tonalElevation = 2.dp, shadowElevation = 3.dp,
+        ) {
+            if (vertical) Column(Modifier.width(52.dp).verticalScroll(rememberScrollState()).padding(vertical = 2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) { controls() }
+            else Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically) { controls() }
+        }
+    }
+}
+
+@Composable
+private fun EditorMenu(
+    layer: Layer?, canImport: Boolean, back: () -> Unit, rename: () -> Unit, importImage: () -> Unit,
+    editImage: () -> Unit, export: () -> Unit, fit: () -> Unit, gestures: () -> Unit, clear: () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        EditorCommandIcon(R.drawable.ic_more, "Options", { open = true })
+        DropdownMenu(open, { open = false }) {
+            DropdownMenuItem(text = { Text("Rename drawing") }, onClick = { open = false; rename() })
+            DropdownMenuItem(text = { Text("Import image") }, onClick = { open = false; importImage() }, enabled = canImport)
+            DropdownMenuItem(text = { Text("Edit selected image") }, onClick = { open = false; editImage() },
+                enabled = layer?.image != null && !layer.locked)
+            DropdownMenuItem(text = { Text("Fit canvas") }, onClick = { open = false; fit() })
+            DropdownMenuItem(text = { Text("Canvas gestures") }, onClick = { open = false; gestures() })
+            DropdownMenuItem(text = { Text("Clear current layer") }, onClick = { open = false; clear() },
+                enabled = layer != null && !layer.locked)
+            DropdownMenuItem(text = { Text("Export PNG") }, onClick = { open = false; export() })
+            DropdownMenuItem(text = { Text("Back to library") }, onClick = { open = false; back() })
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DrawingReview(
+    studio: Studio, drawing: Drawing, snackbar: SnackbarHostState, back: () -> Unit, export: () -> Unit,
+) {
+    val image by produceState<Bitmap?>(null, drawing) {
+        value = suspendCoroutine { continuation ->
+            studio.previewDrawing(drawing) { continuation.resume(it) }
+        }
+    }
+    Scaffold(topBar = {
+        TopAppBar(
+            title = { Text(drawing.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            navigationIcon = { EditorCommandIcon(R.drawable.ic_back, "Return to editor", back) },
+            actions = {
+                TextButton(onClick = export) { Text("Export PNG") }
+                TextButton(onClick = studio::back) { Text("Library") }
+            },
+        )
+    }, snackbarHost = { SnackbarHost(snackbar) }) { insets ->
+        Box(Modifier.padding(insets).fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            contentAlignment = Alignment.Center) {
+            image?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+                ?: CircularProgressIndicator()
+        }
+    }
 }
 
 private val swatches = listOf(
@@ -246,104 +364,105 @@ private fun EditorCommandIcon(icon: Int, label: String, onClick: () -> Unit, ena
 }
 
 @Composable
-private fun BrushTray(studio: Studio, chooseColor: () -> Unit, samplingColor: Boolean, sampleColor: () -> Unit) {
+private fun BrushTools(studio: Studio) {
+    Tool.entries.forEach { tool ->
+        EditorToolHint(tool.name) {
+            val icon = when (tool) {
+                Tool.Pen -> R.drawable.ic_pen
+                Tool.Marker -> R.drawable.ic_marker
+                Tool.Eraser -> R.drawable.ic_eraser
+            }
+            FilledTonalIconToggleButton(
+                checked = studio.brush.tool == tool,
+                onCheckedChange = { studio.brush = studio.brush.copy(tool = tool) },
+            ) { Icon(painterResource(icon), tool.name, Modifier.size(26.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun BrushPanel(studio: Studio, customColor: () -> Unit, eyedropper: () -> Unit, close: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    Surface(color = scheme.surface) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Tool.entries.forEach { tool ->
-                    EditorToolHint(tool.name) {
-                        val icon = when (tool) {
-                            Tool.Pen -> R.drawable.ic_pen
-                            Tool.Marker -> R.drawable.ic_marker
-                            Tool.Eraser -> R.drawable.ic_eraser
-                        }
-                        FilledTonalIconToggleButton(
-                            checked = studio.brush.tool == tool,
-                            onCheckedChange = { studio.brush = studio.brush.copy(tool = tool) },
-                        ) { Icon(painterResource(icon), contentDescription = tool.name, modifier = Modifier.size(26.dp)) }
-                    }
-                }
-                EditorToolHint("Brush color") {
-                    FilledTonalIconButton(onClick = chooseColor, modifier = Modifier.semantics { contentDescription = "Brush color" }) {
-                        Box(Modifier.size(22.dp).background(Color(studio.brush.color), CircleShape)
-                            .border(1.dp, scheme.outline, CircleShape))
-                    }
-                }
-                EditorToolHint("Sample canvas color") {
-                    FilledTonalIconToggleButton(checked = samplingColor, onCheckedChange = { sampleColor() }) {
-                        Icon(painterResource(R.drawable.ic_eyedropper), "Sample canvas color")
-                    }
-                }
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 6.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Brush settings", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            EditorCommandIcon(R.drawable.ic_eyedropper, "Sample canvas color", eyedropper)
+            EditorCommandIcon(R.drawable.ic_close, "Close brush settings", close)
+        }
+        val brush = studio.brush
+        val sample = if (brush.tool == Tool.Eraser) scheme.surface
+            else Color(brush.color).let { if (brush.tool == Tool.Marker) it.copy(alpha = it.alpha * 83f / 255f) else it }
+        Canvas(Modifier.fillMaxWidth().height(44.dp).clip(MaterialTheme.shapes.medium)
+            .background(if (brush.tool == Tool.Eraser) scheme.primaryContainer else scheme.surface)) {
+            val line = androidx.compose.ui.graphics.Path().apply {
+                moveTo(size.width * 0.12f, size.height * 0.64f)
+                cubicTo(size.width * 0.33f, size.height * 0.14f, size.width * 0.38f, size.height * 0.87f,
+                    size.width * 0.58f, size.height * 0.55f)
+                quadraticTo(size.width * 0.73f, size.height * 0.18f, size.width * 0.88f, size.height * 0.43f)
             }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                swatches.forEach { (name, argb) ->
-                    val selectedColor = studio.brush.color == argb.toInt() && studio.brush.tool != Tool.Eraser
-                    Box(
-                        Modifier.size(42.dp).clip(CircleShape)
-                            .clickable(role = Role.Button) {
-                                val tool = if (studio.brush.tool == Tool.Eraser) Tool.Pen else studio.brush.tool
-                                studio.brush = studio.brush.copy(color = argb.toInt(), tool = tool)
-                            }
-                            .semantics { contentDescription = name; selected = selectedColor },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(Modifier.size(if (selectedColor) 34.dp else 28.dp)
-                            .background(Color(argb), CircleShape)
-                            .border(if (selectedColor) 3.dp else 1.dp,
-                                if (selectedColor) scheme.primary else scheme.outlineVariant, CircleShape))
-                    }
-                }
-            }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Size", style = MaterialTheme.typography.labelLarge)
-                Slider(value = studio.brush.width, onValueChange = { studio.brush = studio.brush.copy(width = it) },
-                    valueRange = 1f..140f, modifier = Modifier.weight(1f).semantics { contentDescription = "Brush size" })
-                Text("${studio.brush.width.roundToInt()} px", Modifier.width(54.dp),
-                    style = MaterialTheme.typography.labelMedium)
+            drawPath(line, sample, style = androidx.compose.ui.graphics.drawscope.Stroke(
+                width = (brush.width * 0.25f).dp.toPx().coerceAtLeast(1f), cap = androidx.compose.ui.graphics.StrokeCap.Round))
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Size", style = MaterialTheme.typography.labelLarge)
+            Slider(brush.width, { studio.brush = brush.copy(width = it) }, valueRange = 1f..140f,
+                modifier = Modifier.weight(1f).semantics { contentDescription = "Brush size" })
+            Text("${brush.width.roundToInt()} px", style = MaterialTheme.typography.labelMedium)
+        }
+        ColorSwatches(swatches.map { (name, color) -> name to color.toInt() }, studio)
+        if (studio.recentColors.isNotEmpty()) {
+            Text("Recent colors", style = MaterialTheme.typography.labelMedium)
+            ColorSwatches(studio.recentColors.map { "#${colorHex(it)}" to it }, studio)
+        }
+        TextButton(onClick = customColor) { Text("Custom color") }
+    }
+}
+
+@Composable
+private fun ColorSwatches(colors: List<Pair<String, Int>>, studio: Studio) {
+    val scheme = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+        colors.forEach { (name, color) ->
+            val active = studio.brush.color == color && studio.brush.tool != Tool.Eraser
+            Box(
+                Modifier.size(48.dp).clip(CircleShape)
+                    .clickable(role = Role.Button) { studio.selectColor(color) }
+                    .semantics { contentDescription = name; selected = active },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(if (active) 34.dp else 28.dp).background(Color(color), CircleShape)
+                    .border(if (active) 3.dp else 1.dp,
+                        if (active) scheme.primary else scheme.outlineVariant, CircleShape))
             }
         }
     }
 }
 
 @Composable
-private fun LayerPanel(studio: Studio, drawing: Drawing, importImage: () -> Unit, editImage: () -> Unit) {
+private fun LayerPanel(
+    studio: Studio, drawing: Drawing, importImage: () -> Unit, editImage: () -> Unit,
+    close: () -> Unit, stackHeight: androidx.compose.ui.unit.Dp,
+) {
     var renameId by rememberSaveable { mutableStateOf<String?>(null) }
     val active = drawing.layers.firstOrNull { it.id == studio.activeLayer }
-    val index = drawing.layers.indexOf(active)
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)) {
-        val stackHeight = (maxHeight - 160.dp).coerceIn(52.dp, 220.dp)
-        Column {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("Layers", style = MaterialTheme.typography.headlineSmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = importImage, enabled = drawing.layers.size < MAX_LAYERS) { Text("Import") }
-                    FilledTonalButton(onClick = { studio.addLayer() }, enabled = drawing.layers.size < MAX_LAYERS) {
-                        Text("Add layer")
-                    }
-                }
-            }
-            LayerStack(studio, drawing.layers.asReversed(), stackHeight)
-            active?.let { layer ->
-                var opacity by remember(layer.id, layer.opacity) { mutableFloatStateOf(layer.opacity) }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Opacity", style = MaterialTheme.typography.labelLarge)
-                    Slider(opacity, { opacity = it }, modifier = Modifier.weight(1f).semantics { contentDescription = "Layer opacity" },
-                        onValueChangeFinished = { studio.opacity(layer.id, opacity) })
-                    Text("${(opacity * 100).roundToInt()}%")
-                }
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                    TextButton(onClick = { renameId = layer.id }) { Text("Rename") }
-                    if (layer.image != null) TextButton(onClick = editImage) { Text("Edit image") }
-                    TextButton(onClick = { studio.moveLayer(layer.id, 1) }, enabled = index < drawing.layers.lastIndex) { Text("Up") }
-                    TextButton(onClick = { studio.moveLayer(layer.id, -1) }, enabled = index > 0) { Text("Down") }
-                    TextButton(onClick = { studio.removeLayer(layer.id) }, enabled = drawing.layers.size > 1) { Text("Delete") }
-                }
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Layers", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            EditorCommandIcon(R.drawable.ic_image, "Import image layer", importImage, drawing.layers.size < MAX_LAYERS)
+            EditorCommandIcon(R.drawable.ic_add, "Add layer", { studio.addLayer() }, drawing.layers.size < MAX_LAYERS)
+            EditorCommandIcon(R.drawable.ic_close, "Close layers", close)
+        }
+        LayerStack(studio, drawing, stackHeight, editImage) { renameId = it.id }
+        active?.let { layer ->
+            val opacity = studio.opacityPreview?.takeIf { it.first == layer.id }?.second ?: layer.opacity
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Opacity", style = MaterialTheme.typography.labelLarge)
+                Slider(opacity, { studio.previewOpacity(layer.id, it) }, enabled = !layer.locked,
+                    modifier = Modifier.weight(1f).semantics { contentDescription = "Layer opacity" },
+                    onValueChangeFinished = studio::commitOpacity)
+                Text("${(opacity * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -359,6 +478,11 @@ private fun LayerPanel(studio: Studio, drawing: Drawing, importImage: () -> Unit
 private fun ColorDialog(original: Int, dismiss: () -> Unit, select: (Int) -> Unit) {
     var color by rememberSaveable { mutableIntStateOf(original) }
     var hex by rememberSaveable { mutableStateOf(colorHex(original)) }
+    var spectrum by rememberSaveable { mutableStateOf(true) }
+    val update = { value: Int ->
+        color = value
+        hex = colorHex(value)
+    }
     val hexValid = hex.length == 6 || hex.length == 8
     AlertDialog(
         onDismissRequest = dismiss, title = { Text("Brush color") },
@@ -386,13 +510,18 @@ private fun ColorDialog(original: Int, dismiss: () -> Unit, select: (Int) -> Uni
                 }, prefix = { Text("#") }, label = { Text("Hex color") },
                     placeholder = { Text("RRGGBB or RRGGBBAA") }, singleLine = true,
                     isError = !hexValid, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
-                listOf("Red" to 16, "Green" to 8, "Blue" to 0, "Alpha" to 24).forEach { (name, shift) ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(spectrum, { spectrum = true }, label = { Text("Spectrum") })
+                    FilterChip(!spectrum, { spectrum = false }, label = { Text("RGB") })
+                }
+                if (spectrum) SpectrumPicker(color, update)
+                val channels = listOf("Red" to 16, "Green" to 8, "Blue" to 0, "Alpha" to 24)
+                channels.filter { !spectrum || it.second == 24 }.forEach { (name, shift) ->
                     val channel = color ushr shift and 255
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(name, Modifier.width(45.dp), style = MaterialTheme.typography.labelMedium)
                         Slider(channel.toFloat(), { value ->
-                            color = (color and (255 shl shift).inv()) or (value.roundToInt() shl shift)
-                            hex = colorHex(color)
+                            update((color and (255 shl shift).inv()) or (value.roundToInt() shl shift))
                         }, valueRange = 0f..255f, modifier = Modifier.weight(1f).semantics { contentDescription = name })
                         Text(channel.toString(), Modifier.width(30.dp), style = MaterialTheme.typography.labelMedium)
                     }
@@ -402,6 +531,48 @@ private fun ColorDialog(original: Int, dismiss: () -> Unit, select: (Int) -> Uni
         dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
         confirmButton = { Button(enabled = hexValid, onClick = { select(color) }) { Text("Use color") } },
     )
+}
+
+@Composable
+private fun SpectrumPicker(color: Int, update: (Int) -> Unit) {
+    val hsv = FloatArray(3).also { android.graphics.Color.colorToHSV(color, it) }
+    var hue by rememberSaveable { mutableFloatStateOf(hsv[0]) }
+    LaunchedEffect(color) {
+        if (hsv[1] > 0f && hsv[2] > 0f) hue = hsv[0]
+    }
+    val choose by rememberUpdatedState { saturation: Float, value: Float ->
+        update(android.graphics.Color.HSVToColor(color ushr 24, floatArrayOf(hue, saturation, value)))
+    }
+    val hueColor = Color.hsv(hue, 1f, 1f)
+    Canvas(Modifier.fillMaxWidth().height(112.dp).clip(MaterialTheme.shapes.small)
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                down.consume()
+                choose((down.position.x / size.width).coerceIn(0f, 1f), (1f - down.position.y / size.height).coerceIn(0f, 1f))
+                do {
+                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (change.pressed) {
+                        choose((change.position.x / size.width).coerceIn(0f, 1f),
+                            (1f - change.position.y / size.height).coerceIn(0f, 1f))
+                        change.consume()
+                    }
+                } while (change.pressed)
+            }
+        }.semantics { contentDescription = "Saturation and brightness" }) {
+        drawRect(ColorGradient.horizontalGradient(listOf(Color.White, hueColor)))
+        drawRect(ColorGradient.verticalGradient(listOf(Color.Transparent, Color.Black)))
+        val cursor = Offset(size.width * hsv[1], size.height * (1f - hsv[2]))
+        drawCircle(Color.Black, 7.dp.toPx(), cursor, style = androidx.compose.ui.graphics.drawscope.Stroke(3.dp.toPx()))
+        drawCircle(Color.White, 7.dp.toPx(), cursor, style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Hue", style = MaterialTheme.typography.labelMedium)
+        Slider(hue, { angle ->
+            hue = angle
+            update(android.graphics.Color.HSVToColor(color ushr 24, floatArrayOf(angle, hsv[1], hsv[2])))
+        }, valueRange = 0f..359.9f, modifier = Modifier.weight(1f).semantics { contentDescription = "Hue" })
+    }
 }
 
 private fun colorHex(color: Int): String =

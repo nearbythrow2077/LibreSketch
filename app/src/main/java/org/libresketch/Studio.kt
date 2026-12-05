@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -29,7 +30,19 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     var document by mutableStateOf<Drawing?>(null)
         private set
     var brush by mutableStateOf(Brush())
-    var historyTaps by mutableStateOf(preferences.getBoolean("history_taps", true))
+    var recentColors by mutableStateOf(
+        preferences.getString("recent_colors", null)?.split(',').orEmpty().mapNotNull(String::toIntOrNull)
+    )
+        private set
+    var historyTaps by mutableStateOf(preferences.getBoolean("history_taps", false))
+        private set
+    var canvasRotation by mutableStateOf(preferences.getBoolean("canvas_rotation", true))
+        private set
+    var photoDraft by mutableStateOf<Drawing?>(null)
+        private set
+    var opacityPreview by mutableStateOf<Pair<String, Float>?>(null)
+        private set
+    var imageToPlace by mutableStateOf<String?>(null)
         private set
     var exportFolder by mutableStateOf(preferences.getString("export_folder", null)?.let(Uri::parse))
         private set
@@ -68,6 +81,18 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         preferences.edit().putBoolean("history_taps", enabled).apply()
     }
 
+    fun setCanvasRotationPreference(enabled: Boolean) {
+        canvasRotation = enabled
+        preferences.edit().putBoolean("canvas_rotation", enabled).apply()
+    }
+
+    fun selectColor(color: Int) {
+        val tool = if (brush.tool == Tool.Eraser) Tool.Pen else brush.tool
+        brush = brush.copy(tool = tool, color = color)
+        recentColors = (listOf(color) + recentColors.filter { it != color }).take(8)
+        preferences.edit().putString("recent_colors", recentColors.joinToString(",")).apply()
+    }
+
     fun changeExportFolder(folder: Uri?) {
         val previous = exportFolder
         if (changingExportFolder || (folder == null && previous == null)) return
@@ -97,10 +122,50 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     fun create(width: Int, height: Int, paper: Int) {
         if (busy || document != null) return
         require(validCanvasSize(width, height))
-        val title = "${drawingAdjectives.random()} ${drawingSubjects.random()} ${(10..99).random()}"
-        val drawing = Drawing(title = title, width = width, height = height, paper = paper)
+        val drawing = Drawing(title = nextTitle(), width = width, height = height, paper = paper)
         show(drawing)
         save(drawing)
+    }
+
+    fun preparePhoto(uri: Uri) {
+        if (busy || document != null) return
+        busy = true
+        runIo({ store.importImage(uri) }) { result ->
+            busy = false
+            result.onSuccess { image ->
+                photoDraft = Drawing(title = nextTitle(), width = image.width, height = image.height,
+                    layers = listOf(Layer(name = "Photo", image = image)))
+            }.onFailure { message = "Couldn’t read this photo." }
+        }
+    }
+
+    fun cancelPhoto() {
+        photoDraft = null
+    }
+
+    fun createFromPhoto(crop: Crop?) {
+        val draft = photoDraft ?: return
+        val source = draft.layers.single().image ?: return
+        if (busy || document != null) return
+        busy = true
+        runIo({
+            val box = crop?.bounds() ?: RectF(0f, 0f, 1f, 1f)
+            val left = (source.width * box.left).toInt().coerceIn(0, source.width - 1)
+            val top = (source.height * box.top).toInt().coerceIn(0, source.height - 1)
+            val right = kotlin.math.ceil(source.width * box.right).toInt().coerceIn(left + 1, source.width)
+            val bottom = kotlin.math.ceil(source.height * box.bottom).toInt().coerceIn(top + 1, source.height)
+            val image = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
+            draft.copy(width = image.width, height = image.height,
+                layers = listOf(draft.layers.single().copy(image = image, locked = true), Layer()))
+        }) { result ->
+            busy = false
+            if (photoDraft?.id != draft.id) return@runIo
+            result.onSuccess {
+                photoDraft = null
+                show(it)
+                save(it)
+            }.onFailure { message = "Couldn’t crop this photo." }
+        }
     }
 
     fun open(id: String) {
@@ -138,6 +203,35 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         runIo({ store.thumbnail(id) }) { complete(it.getOrNull()) }
     }
 
+    fun preview(id: String, complete: (Bitmap?) -> Unit) {
+        runIo({ store.preview(id) }) { complete(it.getOrNull()) }
+    }
+
+    fun previewDrawing(drawing: Drawing, complete: (Bitmap?) -> Unit) {
+        runIo({ DrawingRenderer().bitmap(drawing, 1600) }) { complete(it.getOrNull()) }
+    }
+
+    fun previewLayer(drawing: Drawing, layer: Layer, complete: (Bitmap?) -> Unit) {
+        val content = layer.copy(visible = true, opacity = 1f, blend = LayerBlend.Normal)
+        runIo({ DrawingRenderer().bitmap(drawing.copy(paper = Color.TRANSPARENT, layers = listOf(content)), 88) }) {
+            complete(it.getOrNull())
+        }
+    }
+
+    fun duplicateProject(project: ProjectSummary) {
+        if (busy) return
+        busy = true
+        runIo({
+            val original = store.load(project.id)
+            store.save(original.copy(id = newId(), title = "${original.title.take(75)} copy",
+                modified = System.currentTimeMillis()))
+            store.list()
+        }) { result ->
+            busy = false
+            result.onSuccess { projects = it }.onFailure { message = "Couldn’t duplicate this drawing." }
+        }
+    }
+
     fun rename(title: String) = edit { it.copy(title = title.trim().take(80).ifBlank { it.title }) }
 
     fun renameProject(project: ProjectSummary, title: String) {
@@ -156,7 +250,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
 
     fun stroke(stroke: Stroke) {
         val drawing = document ?: return
-        val layer = drawing.layers.firstOrNull { it.id == activeLayer && it.visible } ?: return
+        val layer = drawing.layers.firstOrNull { it.id == activeLayer && it.visible && !it.locked } ?: return
         val pointCount = drawing.layers.sumOf { entry -> entry.strokes.sumOf { it.points.size } }
         if (layer.strokes.size >= ProjectStore.MAX_LAYER_STROKES ||
             pointCount + stroke.points.size > ProjectStore.MAX_PROJECT_POINTS) {
@@ -166,41 +260,79 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         changeLayer(layer.id) { it.copy(strokes = it.strokes + stroke) }
     }
 
-    fun selectLayer(id: String) { activeLayer = id }
+    fun selectLayer(id: String) {
+        opacityPreview = null
+        activeLayer = id
+    }
+
     fun toggleVisibility(id: String) = changeLayer(id) { it.copy(visible = !it.visible) }
-    fun opacity(id: String, value: Float) = changeLayer(id) { it.copy(opacity = value) }
+    fun toggleLock(id: String) = changeLayer(id) { it.copy(locked = !it.locked) }
+    fun blend(id: String, blend: LayerBlend) = changeLayer(id) { if (it.locked) it else it.copy(blend = blend) }
     fun renameLayer(id: String, name: String) = changeLayer(id) { it.copy(name = name) }
 
-    fun placeImage(id: String, placement: ImagePlacement) =
-        changeLayer(id) { if (it.image != null) it.copy(placement = placement) else it }
+    fun previewOpacity(id: String, value: Float) {
+        opacityPreview = id to value
+    }
 
-    fun addLayer(image: Bitmap? = null) {
-        val drawing = document ?: return
+    fun cancelOpacityPreview() {
+        opacityPreview = null
+    }
+
+    fun commitOpacity() {
+        val (id, value) = opacityPreview ?: return
+        opacityPreview = null
+        changeLayer(id) { if (it.locked) it else it.copy(opacity = value) }
+    }
+
+    fun placeImage(id: String, placement: ImagePlacement) =
+        changeLayer(id) { if (it.image != null && !it.locked) it.copy(placement = placement) else it }
+
+    fun addLayer(image: Bitmap? = null, placement: ImagePlacement = ImagePlacement()): String? {
+        val drawing = document ?: return null
         if (drawing.layers.size >= MAX_LAYERS) {
             message = "A drawing can have up to $MAX_LAYERS layers."
-            return
+            return null
         }
         val index = (1..MAX_LAYERS).first { n -> drawing.layers.none { it.name == "Layer $n" } }
-        val layer = Layer(name = if (image == null) "Layer $index" else "Imported image", image = image)
-        edit { it.copy(layers = it.layers + layer) }
-        activeLayer = layer.id
+        val layer = Layer(name = if (image == null) "Layer $index" else "Imported image",
+            image = image, placement = placement)
+        val above = drawing.layers.indexOfFirst { it.id == activeLayer }.let { if (it < 0) drawing.layers.size else it + 1 }
+        edit { it.copy(layers = it.layers.toMutableList().apply { add(above, layer) }) }
+        selectLayer(layer.id)
+        return layer.id
+    }
+
+    fun duplicateLayer(id: String) {
+        val drawing = document ?: return
+        val index = drawing.layers.indexOfFirst { it.id == id }
+        if (index < 0 || drawing.layers.size >= MAX_LAYERS) return
+        val layer = drawing.layers[index]
+        val points = drawing.layers.sumOf { entry -> entry.strokes.sumOf { it.points.size } }
+        if (points + layer.strokes.sumOf { it.points.size } > ProjectStore.MAX_PROJECT_POINTS) {
+            message = "Duplicating this layer would exceed the drawing’s stroke limit."
+            return
+        }
+        val copy = layer.copy(id = newId(), name = "${layer.name.take(75)} copy", locked = false)
+        edit { it.copy(layers = it.layers.toMutableList().apply { add(index + 1, copy) }) }
+        selectLayer(copy.id)
     }
 
     fun moveLayer(id: String, offset: Int) = edit { drawing ->
         val index = drawing.layers.indexOfFirst { it.id == id }
-        if (index < 0 || index + offset !in drawing.layers.indices) drawing
+        if (index < 0 || drawing.layers[index].locked || index + offset !in drawing.layers.indices) drawing
         else drawing.copy(layers = drawing.layers.toMutableList().apply { add(index + offset, removeAt(index)) })
     }
 
     fun removeLayer(id: String) = edit { drawing ->
-        if (drawing.layers.size == 1) drawing else drawing.copy(layers = drawing.layers.filterNot { it.id == id })
+        if (drawing.layers.size == 1) drawing else drawing.copy(layers = drawing.layers.filterNot { it.id == id && !it.locked })
     }
 
-    fun clearLayer() = changeLayer(activeLayer) {
-        it.copy(strokes = emptyList(), image = null, placement = ImagePlacement())
+    fun clearLayer(id: String = activeLayer) = changeLayer(id) {
+        if (it.locked) it else it.copy(strokes = emptyList(), image = null, placement = ImagePlacement())
     }
 
     fun undo() {
+        opacityPreview = null
         val current = document ?: return
         val previous = undo.removeLastOrNull() ?: return
         redo.addLast(current)
@@ -208,18 +340,25 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     }
 
     fun redo() {
+        opacityPreview = null
         val current = document ?: return
         val next = redo.removeLastOrNull() ?: return
         undo.addLast(current)
         publish(next)
     }
 
-    fun importImage(uri: Uri) {
+    fun importImage(uri: Uri, center: Point) {
         val id = document?.id ?: return
         runIo({ store.importImage(uri) }) { result ->
             if (document?.id != id) return@runIo
-            result.onSuccess { addLayer(it) }.onFailure { message = "Couldn’t read this image." }
+            result.onSuccess { image ->
+                imageToPlace = addLayer(image, ImagePlacement(centerX = center.x, centerY = center.y, scale = 0.85f))
+            }.onFailure { message = "Couldn’t read this image." }
         }
+    }
+
+    fun placeImportedImage() {
+        imageToPlace = null
     }
 
     fun exportPng(id: String) {
@@ -285,6 +424,8 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     private fun show(drawing: Drawing) {
         undo.clear()
         redo.clear()
+        opacityPreview = null
+        imageToPlace = null
         returnToGallery = false
         saveFailed = false
         document = drawing
@@ -294,6 +435,8 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
 
     private fun close() {
         returnToGallery = false
+        opacityPreview = null
+        imageToPlace = null
         document = null
         refresh()
     }
@@ -315,6 +458,8 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
 }
 
 private val folderAccess = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+
+private fun nextTitle() = "${drawingAdjectives.random()} ${drawingSubjects.random()} ${(10..99).random()}"
 
 private val drawingAdjectives = listOf("Quiet", "Amber", "Silver", "Soft", "Hidden", "Golden", "Violet", "Misty")
 private val drawingSubjects = listOf("Fern", "Dawn", "Breeze", "Garden", "Tide", "Orchard", "Comet", "Meadow")

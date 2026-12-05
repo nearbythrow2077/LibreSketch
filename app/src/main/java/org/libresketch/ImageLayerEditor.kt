@@ -28,10 +28,13 @@ internal fun ImageLayerEditor(
     drawing: Drawing,
     layer: Layer,
     dismiss: () -> Unit,
+    initialMode: ImageEditMode = ImageEditMode.Crop,
+    creatingFromPhoto: Boolean = false,
+    applying: Boolean = false,
     apply: (ImagePlacement) -> Unit,
 ) {
     var placement by rememberSaveable(layer.id, stateSaver = placementSaver) { mutableStateOf(layer.placement) }
-    var mode by rememberSaveable { mutableStateOf(ImageEditMode.Crop) }
+    var mode by rememberSaveable(layer.id) { mutableStateOf(initialMode) }
     var shape by rememberSaveable { mutableStateOf(layer.placement.crop?.shape ?: CropShape.Rectangle) }
     val crop = placement.crop
     var feather by remember(crop?.featherPx) { mutableFloatStateOf((crop?.featherPx ?: 0).toFloat()) }
@@ -41,10 +44,12 @@ internal fun ImageLayerEditor(
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text("Edit image") },
+                    title = { Text(if (creatingFromPhoto) "Crop photo" else "Edit image") },
                     navigationIcon = { TextButton(onClick = dismiss) { Text("Cancel") } },
                     actions = {
-                        TextButton(onClick = { apply(placement.withFeather(feather)) }) { Text("Apply") }
+                        TextButton(enabled = !applying, onClick = { apply(placement.withFeather(feather)) }) {
+                            Text(if (creatingFromPhoto) "Create drawing" else "Apply")
+                        }
                     },
                 )
             },
@@ -55,19 +60,26 @@ internal fun ImageLayerEditor(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ImageEditMode.entries.forEach { option ->
-                        FilterChip(mode == option, {
-                            placement = placement.withFeather(feather)
-                            mode = option
-                        }, label = { Text(option.name) })
+                    if (!creatingFromPhoto) {
+                        ImageEditMode.entries.forEach { option ->
+                            FilterChip(mode == option, {
+                                placement = placement.withFeather(feather)
+                                mode = option
+                            }, label = { Text(option.name) })
+                        }
                     }
                     Spacer(Modifier.weight(1f))
+                    if (mode == ImageEditMode.Transform) {
+                        TextButton(onClick = { placement = placement.copy(flipped = !placement.flipped) }) {
+                            Text("Flip")
+                        }
+                    }
                     TextButton(onClick = {
                         placement = if (mode == ImageEditMode.Crop) placement.copy(crop = null)
                         else ImagePlacement(crop = placement.crop)
                     }) { Text(if (mode == ImageEditMode.Crop) "Clear crop" else "Reset transform") }
                 }
-                if (mode == ImageEditMode.Crop) {
+                if (mode == ImageEditMode.Crop && !creatingFromPhoto) {
                     Row(
                         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -111,7 +123,7 @@ internal fun ImageLayerEditor(
                     when {
                         mode == ImageEditMode.Transform -> "Drag to move. Pinch, twist, or drag a corner to resize and rotate."
                         shape == CropShape.Freeform -> "Trace the shape. Use Invert to keep the outside."
-                        else -> "Drag across the image to draw the crop."
+                        else -> "Drag to mark a crop. Move it from inside or resize it from a handle."
                     },
                     Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     style = MaterialTheme.typography.bodySmall,
@@ -127,29 +139,31 @@ private fun ImagePlacement.withFeather(feather: Float) =
 private val placementSaver = Saver<ImagePlacement, FloatArray>(
     save = { placement ->
         val crop = placement.crop
-        FloatArray(8 + (crop?.points?.size ?: 0) * 2).apply {
+        FloatArray(9 + (crop?.points?.size ?: 0) * 2).apply {
             this[0] = placement.centerX
             this[1] = placement.centerY
             this[2] = placement.scale
             this[3] = placement.rotation
             this[4] = (crop?.shape?.ordinal ?: -1).toFloat()
-            this[5] = -1f // Earlier drafts put the first normalized point here.
+            this[5] = -2f
             this[6] = if (crop?.inverted == true) 1f else 0f
             this[7] = (crop?.featherPx ?: 0).toFloat()
+            this[8] = if (placement.flipped) 1f else 0f
             crop?.points?.forEachIndexed { index, point ->
-                this[8 + index * 2] = point.x
-                this[9 + index * 2] = point.y
+                this[9 + index * 2] = point.x
+                this[10 + index * 2] = point.y
             }
         }
     },
     restore = { saved ->
+        val hasFlip = saved.getOrNull(5) == -2f
         val crop = CropShape.entries.getOrNull(saved[4].toInt())?.let { shape ->
-            val hasEffects = saved.getOrNull(5) == -1f
-            val pointStart = if (hasEffects) 8 else 5
+            val hasEffects = hasFlip || saved.getOrNull(5) == -1f
+            val pointStart = if (hasFlip) 9 else if (hasEffects) 8 else 5
             Crop(shape, (pointStart until saved.size step 2).map { Point(saved[it], saved[it + 1]) },
                 inverted = hasEffects && saved[6] == 1f,
                 featherPx = if (hasEffects) saved[7].toInt() else 0)
         }
-        ImagePlacement(saved[0], saved[1], saved[2], saved[3], crop)
+        ImagePlacement(saved[0], saved[1], saved[2], saved[3], crop, hasFlip && saved[8] == 1f)
     },
 )

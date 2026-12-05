@@ -41,12 +41,13 @@ internal data class ImagePlacement(
     val scale: Float = 1f,
     val rotation: Float = 0f,
     val crop: Crop? = null,
+    val flipped: Boolean = false,
 ) {
     fun matrix(image: Bitmap, width: Int, height: Int, matrix: Matrix = Matrix()): Matrix {
         val fit = min(width.toFloat() / image.width, height.toFloat() / image.height) * scale
         return matrix.apply {
             setTranslate(-0.5f, -0.5f)
-            postScale(image.width * fit, image.height * fit)
+            postScale(image.width * fit * if (flipped) -1f else 1f, image.height * fit)
             postRotate(rotation)
             postTranslate(centerX * width, centerY * height)
         }
