@@ -121,7 +121,8 @@ internal fun LayerStack(
                             Icon(painterResource(if (layer.visible) R.drawable.ic_visible else R.drawable.ic_hidden),
                                 if (layer.visible) "Hide ${layer.name}" else "Show ${layer.name}")
                         }
-                        LayerOptions(studio, layer, index, layers.size, options, { options = it }, editImage, { rename(layer) })
+                        LayerOptions(studio, layer, index, layers.size, options, { options = it }, editImage,
+                            { rename(layer) }, mergeDestination(drawing.layers, layer.id))
                     }
                 }
             }
@@ -145,10 +146,11 @@ private fun LayerThumbnail(studio: Studio, drawing: Drawing, layer: Layer) {
 @Composable
 private fun LayerOptions(
     studio: Studio, layer: Layer, index: Int, count: Int, open: Boolean, show: (Boolean) -> Unit,
-    editImage: () -> Unit, rename: () -> Unit,
+    editImage: () -> Unit, rename: () -> Unit, mergeTarget: Layer?,
 ) {
     var blending by remember { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
+    var merging by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { studio.selectLayer(layer.id); show(true) }) {
             Icon(painterResource(R.drawable.ic_more), "Options for ${layer.name}")
@@ -167,6 +169,8 @@ private fun LayerOptions(
                 onClick = { show(false); studio.moveLayer(layer.id, 1) })
             DropdownMenuItem(text = { Text("Move down") }, enabled = !layer.locked && index < count - 1,
                 onClick = { show(false); studio.moveLayer(layer.id, -1) })
+            DropdownMenuItem(text = { Text("Merge down") }, enabled = mergeTarget != null && !studio.mergingLayers,
+                onClick = { show(false); merging = true })
             DropdownMenuItem(text = { Text("Clear layer") }, enabled = !layer.locked,
                 onClick = { show(false); clearing = true })
             DropdownMenuItem(text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
@@ -185,4 +189,7 @@ private fun LayerOptions(
     }
     if (clearing) ConfirmDialog("Clear ${layer.name}?", "You can undo this while editing.", "Clear",
         { clearing = false }, { studio.clearLayer(layer.id); clearing = false })
+    if (merging && mergeTarget != null) ConfirmDialog("Merge down?",
+        "Merge ${layer.name} into ${mergeTarget.name} as one raster layer. You can undo this while editing.", "Merge",
+        { merging = false }, { studio.mergeDown(layer.id); merging = false })
 }

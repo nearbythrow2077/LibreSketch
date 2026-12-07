@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.Brush as ColorGradient
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -51,6 +52,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.IntSize
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 import androidx.compose.ui.viewinterop.AndroidView
@@ -70,6 +72,13 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
     var review by rememberSaveable { mutableStateOf(false) }
     var focus by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var samplingColor by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var selecting by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var selectionTool by rememberSaveable { mutableStateOf(SelectionTool.Lasso) }
+    var selectionCombine by rememberSaveable { mutableStateOf(SelectionCombine.Replace) }
+    var selectionTolerance by rememberSaveable { mutableIntStateOf(64) }
+    var moveOutline by rememberSaveable { mutableStateOf(false) }
+    var selectionPanelSize by remember { mutableStateOf(IntSize.Zero) }
+    val movingSelection = moveOutline && studio.pixelSelection != null
     var hiddenRails by remember { mutableIntStateOf(0) }
     var paper by remember { mutableStateOf<PaperView?>(null) }
     val window = LocalWindowInfo.current.containerSize
@@ -98,6 +107,17 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
         studio.cancelOpacityPreview()
         layers = false
     }
+    val closeSelection: () -> Unit = {
+        studio.clearSelection()
+        selecting = false
+        moveOutline = false
+    }
+    val openSelection: () -> Unit = {
+        closeLayers()
+        brushPanel = false
+        selectionCombine = SelectionCombine.Replace
+        selecting = true
+    }
 
     LaunchedEffect(studio.imageToPlace) {
         studio.imageToPlace?.let {
@@ -107,10 +127,11 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
         }
     }
 
-    BackHandler(review || focus || samplingColor || layers || brushPanel) {
+    BackHandler(review || focus || samplingColor || layers || brushPanel || selecting) {
         when {
             review -> review = false
             samplingColor -> samplingColor = false
+            selecting -> closeSelection()
             layers -> closeLayers()
             brushPanel -> brushPanel = false
             else -> focus = false
@@ -124,15 +145,20 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
             val displayed = studio.opacityPreview?.let { (id, value) ->
                 drawing.copy(layers = drawing.layers.map { if (it.id == id) it.copy(opacity = value) else it })
             } ?: drawing
+            val reserved = with(LocalDensity.current) {
+                if (sideRails) selectionPanelSize.width.toDp() else selectionPanelSize.height.toDp()
+            }
+            val canvasSpace = if (!selecting) Modifier else if (sideRails) Modifier.padding(end = reserved)
+                else Modifier.padding(bottom = reserved)
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().then(canvasSpace),
                 factory = { context -> PaperView(context).also { paper = it } },
                 update = {
                     it.brush = studio.brush
                     it.historyTaps = studio.historyTaps
                     it.rotateCanvas = studio.canvasRotation
                     it.verticalRails = sideRails
-                    it.reserveRailSpace = !focus
+                    it.reserveRailSpace = !focus && !selecting
                     it.samplingColor = samplingColor
                     it.onStroke = studio::stroke
                     it.onUndo = studio::undo
@@ -142,11 +168,17 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                         samplingColor = false
                     }
                     it.onRailsHidden = { hidden -> hiddenRails = hidden }
+                    it.onSelectArea = { region, moved ->
+                        studio.selectPixels(region, if (moved) SelectionCombine.Replace else selectionCombine)
+                    }
+                    it.onMagicSelect = { point -> studio.selectMatchingPixels(point, selectionTolerance, selectionCombine) }
+                    it.bindSelection(if (!selecting) null else if (movingSelection) SelectionTool.MoveOutline else selectionTool,
+                        studio.pixelSelection, enabled = !studio.selectionBusy)
                     it.bind(displayed, studio.activeLayer, border)
                 },
             )
 
-            EditorRail(!focus && !samplingColor && hiddenRails and commandMask == 0,
+            EditorRail(!focus && !samplingColor && !selecting && hiddenRails and commandMask == 0,
                 sideRails, first = true, if (sideRails) Modifier.align(Alignment.CenterStart) else Modifier.align(Alignment.TopCenter)) {
                 EditorCommandIcon(R.drawable.ic_done, "Review drawing", { closeLayers(); brushPanel = false; review = true })
                 EditorCommandIcon(R.drawable.ic_undo, "Undo", studio::undo, enabled = studio.canUndo)
@@ -161,7 +193,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                     addPhoto, editImage, { exportPicture(drawing.id) }, { paper?.resetViewport() },
                     { gestureSettings = true }, { clear = true })
             }
-            EditorRail(!focus && !samplingColor && hiddenRails and brushMask == 0,
+            EditorRail(!focus && !samplingColor && !selecting && hiddenRails and brushMask == 0,
                 sideRails, first = false, if (sideRails) Modifier.align(Alignment.CenterEnd) else Modifier.align(Alignment.BottomCenter)) {
                 BrushTools(studio)
                 EditorToolHint("Brush settings") {
@@ -170,7 +202,23 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                         brushPanel = open
                     }) { Icon(painterResource(R.drawable.ic_brush_settings), "Brush settings") }
                 }
+                EditorCommandIcon(R.drawable.ic_select_region, "Select area", openSelection)
                 EditorCommandIcon(R.drawable.ic_image, "Import image", addPhoto, drawing.layers.size < MAX_LAYERS)
+            }
+
+            if (selecting) {
+                SelectionPanel(
+                    studio = studio, active = active, canAddLayer = drawing.layers.size < MAX_LAYERS,
+                    tool = selectionTool, chooseTool = { selectionTool = it; moveOutline = false },
+                    combine = selectionCombine, chooseCombine = { selectionCombine = it; moveOutline = false },
+                    tolerance = selectionTolerance, changeTolerance = { selectionTolerance = it },
+                    moveOutline = movingSelection, toggleMove = { moveOutline = !movingSelection }, close = closeSelection,
+                    modifier = Modifier
+                        .align(if (sideRails) Alignment.CenterEnd else Alignment.BottomCenter)
+                        .widthIn(max = if (sideRails) (maxWidth * 0.38f).coerceAtMost(340.dp) else maxWidth)
+                        .fillMaxWidth().heightIn(max = if (sideRails) maxHeight else maxHeight * 0.52f)
+                        .onSizeChanged { selectionPanelSize = it },
+                )
             }
 
             val panelAlignment = if (sideRails) Alignment.CenterEnd else Alignment.BottomCenter
@@ -211,7 +259,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                     Text("Tap the canvas to pick a color", style = MaterialTheme.typography.labelLarge)
                     TextButton(onClick = { samplingColor = false }) { Text("Cancel") }
                 }
-            } else if (studio.saveFailed || active?.visible == false || active?.locked == true) {
+            } else if (!selecting && (studio.saveFailed || active?.visible == false || active?.locked == true)) {
                 Surface(
                     Modifier.align(Alignment.TopCenter).padding(top = if (sideRails || focus) 12.dp else 64.dp),
                     shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer,
@@ -223,9 +271,15 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
             }
         }
     }
+    studio.selectionDraft?.let { draft ->
+        ImageLayerEditor(draft.drawing, draft.drawing.layers.first { it.id == draft.layerId },
+            dismiss = studio::cancelSelectionPlacement, initialMode = ImageEditMode.Transform, placingSelection = true) {
+            if (studio.applySelectionPlacement(it)) closeSelection()
+        }
+    }
     drawing.layers.firstOrNull { it.id == imageEditorId && it.image != null && !it.locked }?.let { image ->
         ImageLayerEditor(drawing, image, dismiss = { imageEditorId = null }, initialMode = imageEditorMode) {
-            studio.placeImage(image.id, it)
+            studio.applyImageEdits(it)
             imageEditorId = null
         }
     }

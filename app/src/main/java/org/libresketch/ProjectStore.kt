@@ -51,8 +51,9 @@ internal class ProjectStore(private val context: Context) {
             val name = input.readUTF()
             val visible = input.readBoolean()
             val opacity = input.readFloat().also { require(it in 0f..1f) }
-            val bytes = input.readInt().bounded(0, MAX_IMAGE_BYTES)
-            val bitmap = if (bytes == 0) null else decodeImage(ByteArray(bytes).also(input::readFully))
+            val imageLimit = if (version >= FULL_SIZE_IMAGE_VERSION) MAX_FULL_SIZE_IMAGE_BYTES else MAX_IMAGE_BYTES
+            val bytes = input.readInt().bounded(0, imageLimit)
+            val bitmap = if (bytes == 0) null else decodeImage(ByteArray(bytes).also(input::readFully), version)
             val placement = if (version >= 2 && input.readBoolean()) {
                 require(bitmap != null)
                 readPlacement(input, version)
@@ -95,6 +96,8 @@ internal class ProjectStore(private val context: Context) {
     private fun writeDrawing(drawing: Drawing, output: DataOutputStream) {
         val imagePlacements = drawing.layers.filter { it.image != null }.map { it.placement }
         val version = when {
+            drawing.layers.any { it.image?.let { image -> maxOf(image.width, image.height) > MAX_IMAGE_SIDE } == true } ->
+                FULL_SIZE_IMAGE_VERSION
             drawing.layers.any { it.locked || it.blend != LayerBlend.Normal || it.placement.flipped } -> 4
             imagePlacements.any { it.crop?.let { crop -> crop.inverted || crop.featherPx > 0 } == true } -> 3
             drawing.width > MAX_IMAGE_SIDE || drawing.height > MAX_IMAGE_SIDE ||
@@ -314,10 +317,11 @@ internal class ProjectStore(private val context: Context) {
         return ProjectHeader(ProjectSummary(id, title, modified, width, height), version)
     }
 
-    private fun decodeImage(bytes: ByteArray): Bitmap {
+    private fun decodeImage(bytes: ByteArray, version: Int): Bitmap {
         val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, info)
-        require(info.outWidth in 1..MAX_IMAGE_SIDE && info.outHeight in 1..MAX_IMAGE_SIDE)
+        if (version >= FULL_SIZE_IMAGE_VERSION) require(validCanvasSize(info.outWidth, info.outHeight))
+        else require(info.outWidth in 1..MAX_IMAGE_SIDE && info.outHeight in 1..MAX_IMAGE_SIDE)
         return requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
     }
 
@@ -335,10 +339,12 @@ internal class ProjectStore(private val context: Context) {
 
     companion object {
         private const val MAGIC = 0x4c534b31
-        private const val FORMAT_VERSION = 4
+        private const val FULL_SIZE_IMAGE_VERSION = 5
+        private const val FORMAT_VERSION = FULL_SIZE_IMAGE_VERSION
         private const val EXTENSION = ".lsk"
         private const val MAX_IMAGE_SIDE = 1800
         private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024
+        private const val MAX_FULL_SIZE_IMAGE_BYTES = 40 * 1024 * 1024
         const val MAX_PROJECT_POINTS = 1_000_000
         const val MAX_LAYER_STROKES = 5000
         const val MAX_CROP_POINTS = 1024

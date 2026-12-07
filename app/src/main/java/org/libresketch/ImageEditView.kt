@@ -2,6 +2,7 @@
 package org.libresketch
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
@@ -10,6 +11,10 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import androidx.core.graphics.get
+import androidx.core.graphics.withMatrix
+import androidx.core.graphics.withSave
 import androidx.core.graphics.withTranslation
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -18,33 +23,41 @@ import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sign
 
 internal class ImageEditView(context: Context) : View(context) {
     private val renderer = DrawingRenderer(interactive = true)
     private val croppedPreview = CroppedImages()
-    private val fadedImage = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 70 }
+    private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val fadedImage = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 75 }
     private val guide = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val pin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val density = resources.displayMetrics.density
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val bounds = RectF()
+    private val unitBounds = RectF(0f, 0f, 1f, 1f)
     private val outline = Path()
-    private val cropMatrix = Matrix()
-    private val freeform = mutableListOf<Point>()
+    private val cropToView = Matrix()
+    private val viewToCrop = Matrix()
+    private val coordinates = FloatArray(2)
+
     private var document: Drawing? = null
     private var layer: Layer? = null
     private var placement = ImagePlacement()
     private var mode = ImageEditMode.Crop
     private var shape = CropShape.Rectangle
+    private var cropDrag: ImageCropDrag? = null
+    private var candidate: Crop? = null
+    private var gestureStart: ImagePlacement? = null
+    private var down = Point(0f, 0f)
+    private var moved = false
+    private var movable = false
+    private var corner = false
     private var previous: Point? = null
     private var pinch: Pair<Point, Point>? = null
-    private var corner = false
-    private var startCrop: Point? = null
-    private var fixedCropCorner: Point? = null
-    private var movingCrop = false
-    private var gestureStart: ImagePlacement? = null
-    private var candidate: Crop? = null
+    private var rotation = 0f
+
     var onChange: (ImagePlacement) -> Unit = {}
+    var onLayerPicked: (String) -> Unit = {}
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
@@ -52,10 +65,10 @@ internal class ImageEditView(context: Context) : View(context) {
     }
 
     fun bind(drawing: Drawing, selected: Layer, value: ImagePlacement, editMode: ImageEditMode, cropShape: CropShape, accent: Int) {
+        if (layer?.id != selected.id || mode != editMode || shape != cropShape) clearGesture()
         document = drawing
         layer = selected
         placement = value
-        if (mode != editMode || shape != cropShape) clearGesture()
         mode = editMode
         shape = cropShape
         guide.color = accent
@@ -69,26 +82,10 @@ internal class ImageEditView(context: Context) : View(context) {
         val selected = layer ?: return
         val bitmap = selected.image ?: return
         if (mode == ImageEditMode.Crop) {
-            fit(bitmap.width, bitmap.height)
-            val crop = candidate ?: placement.crop
-            if (crop != null) canvas.drawBitmap(bitmap, null, bounds, fadedImage)
-            croppedPreview.draw(canvas, bitmap, bounds, crop)
-            val path = crop?.outline(outline) ?: return
-            cropMatrix.setScale(bounds.width(), bounds.height())
-            cropMatrix.postTranslate(bounds.left, bounds.top)
-            path.transform(cropMatrix)
-            canvas.drawPath(path, guide)
-            if (crop.shape != CropShape.Freeform) {
-                val box = crop.bounds()
-                for (x in listOf(box.left, box.right)) for (y in listOf(box.top, box.bottom)) {
-                    val cx = bounds.left + x * bounds.width()
-                    val cy = bounds.top + y * bounds.height()
-                    canvas.drawCircle(cx, cy, 5f * density, pin)
-                    canvas.drawCircle(cx, cy, 5f * density, guide)
-                }
-            }
+            if (fitCrop(bitmap) > 0f) drawCrop(canvas, bitmap)
         } else {
-            val scale = fit(drawing.width, drawing.height)
+            val scale = fitDrawing(drawing)
+            if (scale <= 0f) return
             val preview = drawing.copy(layers = drawing.layers.map {
                 if (it.id == selected.id) it.copy(placement = placement, visible = true,
                     opacity = if (it.opacity == 0f) 1f else it.opacity) else it
@@ -97,7 +94,7 @@ internal class ImageEditView(context: Context) : View(context) {
                 scale(scale, scale)
                 renderer.draw(this, preview)
             }
-            val corners = transformCorners(drawing, selected, scale)
+            val corners = transformCorners(drawing, bitmap, scale)
             outline.apply {
                 rewind()
                 moveTo(corners[0], corners[1])
@@ -105,37 +102,71 @@ internal class ImageEditView(context: Context) : View(context) {
                 close()
             }
             canvas.drawPath(outline, guide)
-            for (i in 0..6 step 2) {
-                canvas.drawCircle(corners[i], corners[i + 1], 6f * density, pin)
-                canvas.drawCircle(corners[i], corners[i + 1], 6f * density, guide)
+            for (i in 0..6 step 2) drawPin(canvas, corners[i], corners[i + 1], 6f)
+        }
+    }
+
+    private fun drawCrop(canvas: Canvas, bitmap: Bitmap) {
+        val crop = candidate ?: placement.crop
+        canvas.withMatrix(cropToView) {
+            if (crop != null) drawBitmap(bitmap, null, unitBounds, fadedImage)
+            if (candidate == null) {
+                croppedPreview.draw(this, bitmap, unitBounds, crop)
+            } else if (crop != null) {
+                // Use the outline during movement. Rebuild the feathered mask when the drag ends.
+                withSave {
+                    if (crop.inverted) clipOutPath(crop.outline(outline)) else clipPath(crop.outline(outline))
+                    drawBitmap(bitmap, null, unitBounds, imagePaint)
+                }
             }
         }
+        crop ?: return
+        val path = crop.outline(outline)
+        path.transform(cropToView)
+        canvas.drawPath(path, guide)
+        val box = crop.bounds()
+        val handles = when (crop.shape) {
+            CropShape.Rectangle, CropShape.Square -> floatArrayOf(box.left, box.top, box.right, box.top,
+                box.right, box.bottom, box.left, box.bottom, box.centerX(), box.top,
+                box.right, box.centerY(), box.centerX(), box.bottom, box.left, box.centerY())
+            CropShape.Ellipse, CropShape.Circle -> floatArrayOf(box.centerX(), box.top, box.right, box.centerY(),
+                box.centerX(), box.bottom, box.left, box.centerY())
+            CropShape.Freeform -> return
+        }
+        cropToView.mapPoints(handles)
+        for (i in handles.indices step 2) drawPin(canvas, handles[i], handles[i + 1], 5f)
+    }
+
+    private fun drawPin(canvas: Canvas, x: Float, y: Float, radius: Float) {
+        canvas.drawCircle(x, y, radius * density, pin)
+        canvas.drawCircle(x, y, radius * density, guide)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val drawing = document ?: return false
         val selected = layer ?: return false
         val image = selected.image ?: return false
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            clearGesture()
             parent.requestDisallowInterceptTouchEvent(true)
             gestureStart = placement
+            down = Point(event.x, event.y)
+            rotation = placement.rotation
         }
+        if (action == MotionEvent.ACTION_MOVE && distance(down, Point(event.x, event.y)) >= slop) moved = true
+        if (action == MotionEvent.ACTION_POINTER_DOWN) moved = true
         if (mode == ImageEditMode.Crop) {
-            fit(image.width, image.height)
-            cropTouch(event, image.width, image.height)
+            val scale = fitCrop(image)
+            if (scale > 0f) cropTouch(event, image, scale)
         } else {
-            val scale = fit(drawing.width, drawing.height)
-            transformTouch(event, drawing, selected, scale)
+            val scale = fitDrawing(drawing)
+            if (scale > 0f) transformTouch(event, drawing, selected, image, scale)
         }
-        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            if (event.actionMasked == MotionEvent.ACTION_CANCEL) gestureStart?.let(::update)
-            else {
-                if (mode == ImageEditMode.Transform && placement.rotation != gestureStart?.rotation) {
-                    val angle = (placement.rotation / 90f).roundToInt() * 90f
-                    if (abs(placement.rotation - angle) <= 3f) update(placement.copy(rotation = angle % 360f))
-                }
-                performClick()
-            }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (action == MotionEvent.ACTION_CANCEL) {
+                gestureStart?.takeIf { it != placement }?.let(::update)
+            } else if (!moved) performClick()
             clearGesture()
             parent.requestDisallowInterceptTouchEvent(false)
         }
@@ -145,54 +176,30 @@ internal class ImageEditView(context: Context) : View(context) {
 
     override fun performClick(): Boolean = super.performClick()
 
-    private fun cropTouch(event: MotionEvent, imageWidth: Int, imageHeight: Int) {
-        val current = normalPoint(event.x, event.y)
+    private fun cropTouch(event: MotionEvent, image: Bitmap, scale: Float) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val oldCrop = placement.crop?.takeIf { it.shape == shape && shape != CropShape.Freeform }
-                oldCrop?.bounds()?.let { box ->
-                    for ((x, oppositeX) in listOf(box.left to box.right, box.right to box.left)) {
-                        for ((y, oppositeY) in listOf(box.top to box.bottom, box.bottom to box.top)) {
-                            if (hypot(event.x - bounds.left - x * bounds.width(),
-                                    event.y - bounds.top - y * bounds.height()) <= 18f * density) {
-                                fixedCropCorner = Point(oppositeX, oppositeY)
-                            }
-                        }
-                    }
-                    movingCrop = fixedCropCorner == null && box.contains(current.x, current.y)
-                }
-                if (fixedCropCorner == null && !bounds.contains(event.x, event.y)) return
-                startCrop = current
-                freeform.add(current)
+                cropDrag = ImageCropDrag(shape, placement.crop, cropPoint(event.x, event.y), image.width, image.height,
+                    image.width * scale, image.height * scale, 16f * density).takeIf { it.canStart }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                cropDrag = null
+                candidate = null
             }
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
-                val first = startCrop ?: return
-                val oldCrop = placement.crop
-                val points = if (shape == CropShape.Freeform) {
-                    if (freeform.size < ProjectStore.MAX_CROP_POINTS && freeform.last() != current) freeform.add(current)
-                    if (freeform.size >= 3) freeform.toList() else null
-                } else if (movingCrop && oldCrop != null) {
-                    val box = oldCrop.bounds()
-                    val dx = (current.x - first.x).coerceIn(-box.left, 1f - box.right)
-                    val dy = (current.y - first.y).coerceIn(-box.top, 1f - box.bottom)
-                    oldCrop.points.map { Point(it.x + dx, it.y + dy) }
-                } else {
-                    val anchor = fixedCropCorner ?: first
-                    val last = if (shape == CropShape.Circle || shape == CropShape.Square) {
-                        val width = (current.x - anchor.x) * imageWidth
-                        val height = (current.y - anchor.y) * imageHeight
-                        val side = min(abs(width), abs(height))
-                        Point((anchor.x + sign(width) * side / imageWidth).coerceIn(0f, 1f),
-                            (anchor.y + sign(height) * side / imageHeight).coerceIn(0f, 1f))
-                    } else current
-                    listOf(anchor, last)
+                val drag = cropDrag ?: return
+                if (!moved) return
+                if (shape == CropShape.Freeform && event.actionMasked == MotionEvent.ACTION_MOVE) {
+                    for (index in 0 until event.historySize) {
+                        drag.change(cropPoint(event.getHistoricalX(index), event.getHistoricalY(index)))
+                    }
                 }
-                candidate = points?.let { Crop(shape, it, inverted = oldCrop?.inverted == true) }
+                candidate = drag.change(cropPoint(event.x, event.y))
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     candidate?.let {
                         val area = it.bounds()
-                        if (area.width() * imageWidth >= 1f && area.height() * imageHeight >= 1f) {
-                            update(placement.copy(crop = it.copy(featherPx = oldCrop?.featherPx ?: 0)))
+                        if (area.width() * image.width >= 0.999f && area.height() * image.height >= 0.999f) {
+                            update(placement.copy(crop = it))
                         }
                     }
                 }
@@ -200,61 +207,99 @@ internal class ImageEditView(context: Context) : View(context) {
         }
     }
 
-    private fun transformTouch(event: MotionEvent, drawing: Drawing, selected: Layer, scale: Float) {
-        if (scale <= 0f) return
+    private fun transformTouch(event: MotionEvent, drawing: Drawing, selected: Layer, image: Bitmap, scale: Float) {
         fun point(index: Int) = Point((event.getX(index) - bounds.left) / scale, (event.getY(index) - bounds.top) / scale)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                val corners = transformCorners(drawing, selected, scale)
-                corner = (0..6 step 2).any { hypot(event.x - corners[it], event.y - corners[it + 1]) <= 24f * density }
-                previous = point(0)
+                val corners = transformCorners(drawing, image, scale)
+                corner = (0..6 step 2).any { hypot(event.x - corners[it], event.y - corners[it + 1]) <= 22f * density }
+                val touch = point(0)
+                val local = imagePoint(image, drawing, placement, touch)
+                movable = corner || local != null &&
+                    (placement.crop?.takeUnless { it.inverted }?.bounds() ?: unitBounds).contains(local.x, local.y)
+                previous = touch
             }
-            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
-                pinch = null
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (movable && event.pointerCount == 2) pinch = point(0) to point(1)
                 previous = null
                 corner = false
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                pinch = null
+                previous = (0 until event.pointerCount).firstOrNull { it != event.actionIndex }?.let(::point)
+            }
             MotionEvent.ACTION_MOVE -> {
+                if (!movable || !moved) return
                 val current = point(0)
                 if (event.pointerCount >= 2) {
                     val second = point(1)
                     pinch?.let { (oldFirst, oldSecond) ->
-                        val angle = angle(current, second) - angle(oldFirst, oldSecond)
                         val oldDistance = distance(oldFirst, oldSecond)
                         if (oldDistance > 0.5f) {
                             changeTransform(drawing, mid(oldFirst, oldSecond), mid(current, second),
-                                distance(current, second) / oldDistance, angle)
+                                distance(current, second) / oldDistance, angle(current, second) - angle(oldFirst, oldSecond))
                         }
                     }
                     pinch = current to second
                 } else {
-                    previous?.let { old ->
-                        if (corner) {
-                            val center = Point(placement.centerX * drawing.width, placement.centerY * drawing.height)
-                            val oldDistance = distance(center, old)
-                            if (oldDistance > 0.5f) changeTransform(drawing, center, center,
-                                distance(center, current) / oldDistance, angle(center, current) - angle(center, old))
-                        } else changeTransform(drawing, old, current, 1f, 0f)
-                    }
-                    previous = current
+                    dragImage(drawing, image, current)
                 }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (moved && movable) dragImage(drawing, image, point(0))
+                else if (!moved && !corner) imageAt(drawing, point(0))?.takeUnless { it == selected.id }?.let(onLayerPicked)
             }
         }
     }
 
+    private fun dragImage(drawing: Drawing, image: Bitmap, current: Point) {
+        previous?.takeUnless { it == current }?.let { old ->
+            if (corner) {
+                val center = placement.visibleCenter(image, drawing.width, drawing.height)
+                val oldDistance = distance(center, old)
+                if (oldDistance > 0.5f) changeTransform(drawing, center, center,
+                    distance(center, current) / oldDistance, angle(center, current) - angle(center, old))
+            } else changeTransform(drawing, old, current, 1f, 0f)
+        }
+        previous = current
+    }
+
+    private fun imageAt(drawing: Drawing, touch: Point): String? {
+        if (touch.x !in 0f..<drawing.width.toFloat() || touch.y !in 0f..<drawing.height.toFloat()) return null
+        return drawing.layers.asReversed().firstOrNull { entry ->
+            val bitmap = entry.image ?: return@firstOrNull false
+            if (!entry.visible || entry.locked || entry.opacity <= 0f) return@firstOrNull false
+            val value = if (entry.id == layer?.id) placement else entry.placement
+            val point = imagePoint(bitmap, drawing, value, touch) ?: return@firstOrNull false
+            val inside = unitBounds.contains(point.x, point.y)
+            val crop = value.crop
+            val kept = crop == null || crop.contains(point) != crop.inverted
+            inside && kept && Color.alpha(bitmap[
+                (point.x * bitmap.width).toInt().coerceIn(0, bitmap.width - 1),
+                (point.y * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)]) > 0
+        }?.id
+    }
+
+    private fun imagePoint(image: Bitmap, drawing: Drawing, value: ImagePlacement, touch: Point): Point? {
+        val inverse = Matrix()
+        if (!value.matrix(image, drawing.width, drawing.height).invert(inverse)) return null
+        return map(inverse, touch.x, touch.y)
+    }
+
     private fun changeTransform(drawing: Drawing, from: Point, to: Point, factor: Float, radians: Float) {
-        val scale = (placement.scale * factor).coerceIn(0.05f, 20f)
-        val ratio = scale / placement.scale
-        val x = (placement.centerX * drawing.width - from.x) * ratio
-        val y = (placement.centerY * drawing.height - from.y) * ratio
-        val centerX = (to.x + x * cos(radians) - y * sin(radians)) / drawing.width
-        val centerY = (to.y + x * sin(radians) + y * cos(radians)) / drawing.height
-        val degrees = Math.toDegrees(radians.toDouble()).toFloat()
-        update(placement.copy(centerX = centerX.coerceIn(-4f, 5f), centerY = centerY.coerceIn(-4f, 5f),
-            scale = scale, rotation = (placement.rotation + degrees) % 360f))
+        val nextScale = (placement.scale * factor).coerceIn(0.05f, 20f)
+        rotation += Math.toDegrees(radians.toDouble()).toFloat()
+        val rightAngle = (rotation / 90f).roundToInt() * 90f
+        val angle = when {
+            radians == 0f -> placement.rotation
+            abs(rotation - rightAngle) <= 2f -> rightAngle
+            else -> rotation
+        }
+        update(placement.transformed(drawing.width, drawing.height, from, to, nextScale, angle))
     }
 
     private fun update(value: ImagePlacement) {
+        if (value == placement) return
         placement = value
         onChange(value)
     }
@@ -262,22 +307,28 @@ internal class ImageEditView(context: Context) : View(context) {
     private fun clearGesture() {
         previous = null
         pinch = null
-        startCrop = null
-        fixedCropCorner = null
-        movingCrop = false
+        cropDrag = null
         candidate = null
         gestureStart = null
-        freeform.clear()
+        moved = false
+        movable = false
+        corner = false
     }
 
-    private fun normalPoint(x: Float, y: Float) =
-        Point(((x - bounds.left) / bounds.width()).coerceIn(0f, 1f), ((y - bounds.top) / bounds.height()).coerceIn(0f, 1f))
+    private fun map(matrix: Matrix, x: Float, y: Float): Point {
+        coordinates[0] = x
+        coordinates[1] = y
+        matrix.mapPoints(coordinates)
+        return Point(coordinates[0], coordinates[1])
+    }
 
-    private fun transformCorners(drawing: Drawing, selected: Layer, scale: Float): FloatArray {
-        val crop = placement.crop?.takeUnless { it.inverted }?.bounds() ?: RectF(0f, 0f, 1f, 1f)
+    private fun cropPoint(x: Float, y: Float) = map(viewToCrop, x, y)
+
+    private fun transformCorners(drawing: Drawing, image: Bitmap, scale: Float): FloatArray {
+        val crop = placement.crop?.takeUnless { it.inverted }?.bounds() ?: unitBounds
         val corners = floatArrayOf(crop.left, crop.top, crop.right, crop.top,
             crop.right, crop.bottom, crop.left, crop.bottom)
-        placement.matrix(requireNotNull(selected.image), drawing.width, drawing.height).apply {
+        placement.matrix(image, drawing.width, drawing.height).apply {
             postScale(scale, scale)
             postTranslate(bounds.left, bounds.top)
             mapPoints(corners)
@@ -285,14 +336,30 @@ internal class ImageEditView(context: Context) : View(context) {
         return corners
     }
 
-    private fun fit(contentWidth: Int, contentHeight: Int): Float {
-        val pad = 16f * density
-        val scale = min(((width - 2 * pad) / contentWidth).coerceAtLeast(0f),
-            ((height - 2 * pad) / contentHeight).coerceAtLeast(0f))
-        val x = (width - contentWidth * scale) / 2f
-        val y = (height - contentHeight * scale) / 2f
+    private fun fitCrop(bitmap: Bitmap): Float {
+        val radians = Math.toRadians(placement.rotation.toDouble())
+        val cosine = abs(cos(radians)).toFloat()
+        val sine = abs(sin(radians)).toFloat()
+        val scale = fit(bitmap.width * cosine + bitmap.height * sine, bitmap.width * sine + bitmap.height * cosine)
+        cropToView.setTranslate(-0.5f, -0.5f)
+        cropToView.postScale(bitmap.width * scale * if (placement.flipped) -1f else 1f, bitmap.height * scale)
+        cropToView.postRotate(placement.rotation)
+        cropToView.postTranslate(width / 2f, height / 2f)
+        return if (cropToView.invert(viewToCrop)) scale else 0f
+    }
+
+    private fun fitDrawing(drawing: Drawing): Float {
+        val scale = fit(drawing.width.toFloat(), drawing.height.toFloat())
+        val x = (width - drawing.width * scale) / 2f
+        val y = (height - drawing.height * scale) / 2f
         bounds.set(x, y, width - x, height - y)
         return scale
+    }
+
+    private fun fit(contentWidth: Float, contentHeight: Float): Float {
+        val pad = 16f * density
+        return min(((width - 2 * pad) / contentWidth).coerceAtLeast(0f),
+            ((height - 2 * pad) / contentHeight).coerceAtLeast(0f))
     }
 
     private fun distance(a: Point, b: Point) = hypot(b.x - a.x, b.y - a.y)

@@ -5,7 +5,9 @@ import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.RectF
+import android.graphics.Region
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -24,6 +26,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     private val redo = ArrayDeque<Drawing>()
     private var pendingSave: Drawing? = null
     private var returnToGallery = false
+    private var selectionRequest = 0
 
     var projects by mutableStateOf(emptyList<ProjectSummary>())
         private set
@@ -62,6 +65,14 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     var saving by mutableStateOf(false)
         private set
     var saveFailed by mutableStateOf(false)
+        private set
+    var mergingLayers by mutableStateOf(false)
+        private set
+    var pixelSelection by mutableStateOf<Region?>(null)
+        private set
+    var selectionBusy by mutableStateOf(false)
+        private set
+    var selectionDraft by mutableStateOf<SelectionDraft?>(null)
         private set
 
     val canUndo: Boolean get() = undo.isNotEmpty()
@@ -143,18 +154,19 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         photoDraft = null
     }
 
-    fun createFromPhoto(crop: Crop?) {
+    fun createFromPhoto(placement: ImagePlacement) {
         val draft = photoDraft ?: return
         val source = draft.layers.single().image ?: return
         if (busy || document != null) return
         busy = true
         runIo({
-            val box = crop?.bounds() ?: RectF(0f, 0f, 1f, 1f)
+            val box = placement.crop?.bounds() ?: RectF(0f, 0f, 1f, 1f)
             val left = (source.width * box.left).toInt().coerceIn(0, source.width - 1)
             val top = (source.height * box.top).toInt().coerceIn(0, source.height - 1)
             val right = kotlin.math.ceil(source.width * box.right).toInt().coerceIn(left + 1, source.width)
             val bottom = kotlin.math.ceil(source.height * box.bottom).toInt().coerceIn(top + 1, source.height)
-            val image = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
+            val rotation = Matrix().apply { setRotate(placement.rotation) }
+            val image = Bitmap.createBitmap(source, left, top, right - left, bottom - top, rotation, true)
             draft.copy(width = image.width, height = image.height,
                 layers = listOf(draft.layers.single().copy(image = image, locked = true), Layer()))
         }) { result ->
@@ -284,8 +296,96 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         changeLayer(id) { if (it.locked) it else it.copy(opacity = value) }
     }
 
-    fun placeImage(id: String, placement: ImagePlacement) =
-        changeLayer(id) { if (it.image != null && !it.locked) it.copy(placement = placement) else it }
+    fun applyImageEdits(edits: ImageEdits) {
+        val drawing = document ?: return
+        val layers = drawing.layers.associateBy { it.id }
+        val order = edits.order.takeIf { it.size == layers.size && it.toSet() == layers.keys }
+            ?: drawing.layers.map { it.id }
+        edit {
+            drawing.copy(layers = order.map { id ->
+                val layer = layers.getValue(id)
+                val placement = edits.placements[id]
+                if (placement != null && layer.image != null && !layer.locked) layer.copy(placement = placement)
+                else layer
+            })
+        }
+        if (edits.activeLayer in layers) selectLayer(edits.activeLayer)
+    }
+
+    fun selectPixels(region: Region, mode: SelectionCombine) {
+        selectionRequest++
+        pixelSelection = combinedSelection(pixelSelection, region, mode)
+    }
+
+    fun selectMatchingPixels(point: Point, tolerance: Int, mode: SelectionCombine) {
+        val drawing = document ?: return
+        if (selectionBusy) return
+        val request = ++selectionRequest
+        selectionBusy = true
+        runIo({ magicSelection(drawing, point.x.toInt(), point.y.toInt(), tolerance) }) { result ->
+            selectionBusy = false
+            if (request != selectionRequest || document !== drawing) return@runIo
+            result.onSuccess { selectPixels(it, mode) }.onFailure { message = "Couldn’t select matching pixels." }
+        }
+    }
+
+    fun invertSelection() {
+        val drawing = document ?: return
+        val selected = pixelSelection ?: return
+        val complement = Region(0, 0, drawing.width, drawing.height).apply { op(selected, Region.Op.DIFFERENCE) }
+        selectPixels(complement, SelectionCombine.Replace)
+    }
+
+    fun clearSelection() {
+        selectionRequest++
+        pixelSelection = null
+        selectionDraft = null
+    }
+
+    fun prepareSelectionEdit(action: SelectionAction) {
+        val drawing = document ?: return
+        val selected = pixelSelection ?: return
+        val layer = drawing.layers.firstOrNull { it.id == activeLayer && it.hasSelectablePixels } ?: return
+        if (selectionBusy || (action != SelectionAction.Clear && drawing.layers.size >= MAX_LAYERS) ||
+            (action != SelectionAction.Duplicate && layer.locked)) return
+        val request = ++selectionRequest
+        selectionBusy = true
+        runIo({ editSelectedPixels(drawing, layer, selected, action) }) { result ->
+            selectionBusy = false
+            if (request != selectionRequest || document !== drawing || activeLayer != layer.id) return@runIo
+            result.onSuccess { edited ->
+                when {
+                    edited == null -> message = "The selection contains no pixels on the active layer."
+                    edited.newLayerId == null -> {
+                        edit { edited.drawing }
+                        clearSelection()
+                    }
+                    else -> selectionDraft = SelectionDraft(drawing, edited.drawing, edited.newLayerId)
+                }
+            }.onFailure { message = "Couldn’t edit the selected pixels." }
+        }
+    }
+
+    fun cancelSelectionPlacement() {
+        selectionDraft = null
+    }
+
+    fun applySelectionPlacement(edits: ImageEdits): Boolean {
+        val draft = selectionDraft ?: return false
+        if (document !== draft.original) {
+            selectionDraft = null
+            message = "The drawing changed. Try placing the selection again."
+            return false
+        }
+        edit {
+            draft.drawing.copy(layers = draft.drawing.layers.map { layer ->
+                if (layer.id == draft.layerId) layer.copy(placement = edits.placements.getValue(layer.id)) else layer
+            })
+        }
+        selectLayer(draft.layerId)
+        clearSelection()
+        return true
+    }
 
     fun addLayer(image: Bitmap? = null, placement: ImagePlacement = ImagePlacement()): String? {
         val drawing = document ?: return null
@@ -321,6 +421,36 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         val index = drawing.layers.indexOfFirst { it.id == id }
         if (index < 0 || drawing.layers[index].locked || index + offset !in drawing.layers.indices) drawing
         else drawing.copy(layers = drawing.layers.toMutableList().apply { add(index + offset, removeAt(index)) })
+    }
+
+    fun mergeDown(id: String) {
+        val drawing = document ?: return
+        val destination = mergeDestination(drawing.layers, id) ?: return
+        val source = drawing.layers.first { it.id == id }
+        if (mergingLayers) return
+        mergingLayers = true
+        runIo({
+            val pair = drawing.copy(paper = Color.TRANSPARENT, layers = listOf(destination, source))
+            DrawingRenderer().bitmap(pair, maxOf(drawing.width, drawing.height))
+        }) { result ->
+            mergingLayers = false
+            if (document !== drawing) {
+                if (document?.id == drawing.id) message = "The drawing changed. Try merging again."
+                return@runIo
+            }
+            result.onSuccess { bitmap ->
+                val merged = destination.copy(image = bitmap, strokes = emptyList(), placement = ImagePlacement(),
+                    opacity = 1f)
+                edit { it.copy(layers = it.layers.mapNotNull { layer ->
+                    when (layer.id) {
+                        id -> null
+                        destination.id -> merged
+                        else -> layer
+                    }
+                }) }
+                selectLayer(destination.id)
+            }.onFailure { message = "Couldn’t merge these layers." }
+        }
     }
 
     fun removeLayer(id: String) = edit { drawing ->
@@ -424,6 +554,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     private fun show(drawing: Drawing) {
         undo.clear()
         redo.clear()
+        clearSelection()
         opacityPreview = null
         imageToPlace = null
         returnToGallery = false
@@ -435,6 +566,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
 
     private fun close() {
         returnToGallery = false
+        clearSelection()
         opacityPreview = null
         imageToPlace = null
         document = null
@@ -460,6 +592,16 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
 private val folderAccess = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
 private fun nextTitle() = "${drawingAdjectives.random()} ${drawingSubjects.random()} ${(10..99).random()}"
+
+internal fun mergeDestination(layers: List<Layer>, id: String): Layer? {
+    val index = layers.indexOfFirst { it.id == id }
+    if (index < 1) return null
+    val layer = layers[index]
+    if (layer.locked || !layer.visible || layer.opacity <= 0f || layer.blend != LayerBlend.Normal ||
+        layer.image == null && layer.strokes.isEmpty()) return null
+    val below = layers.subList(0, index).lastOrNull { it.visible } ?: return null
+    return below.takeIf { !it.locked && it.blend == LayerBlend.Normal }
+}
 
 private val drawingAdjectives = listOf("Quiet", "Amber", "Silver", "Soft", "Hidden", "Golden", "Violet", "Misty")
 private val drawingSubjects = listOf("Fern", "Dawn", "Breeze", "Garden", "Tide", "Orchard", "Comet", "Meadow")
