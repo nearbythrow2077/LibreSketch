@@ -3,13 +3,18 @@ package org.libresketch
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Region
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.core.graphics.withMatrix
+import androidx.core.graphics.withTranslation
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -34,6 +39,15 @@ internal class PaperView(context: Context) : View(context) {
     private var offsetY = 0f
     private var strokeStartAxis = 0f
     private var hiddenRails = 0
+    private val selectionEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.BLACK }
+    private val selectionDash = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = Color.WHITE }
+    private var dashScale = 0f
+    private var selectionTool: SelectionTool? = null
+    private var selectedRegion: Region? = null
+    private var selectionOutline: Path? = null
+    private var selectionGesture: SelectionGesture? = null
+    private var selectionEnabled = true
+    private var selectionStartedOnPaper = false
 
     var brush = Brush()
     var historyTaps = false
@@ -53,6 +67,8 @@ internal class PaperView(context: Context) : View(context) {
     var onRedo: () -> Unit = {}
     var onColorSampled: (Int) -> Unit = {}
     var onRailsHidden: (Int) -> Unit = {}
+    var onSelectArea: (Region, Boolean) -> Unit = { _, _ -> }
+    var onMagicSelect: (Point) -> Unit = {}
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
@@ -66,6 +82,18 @@ internal class PaperView(context: Context) : View(context) {
         activeLayer = layer
         frame.color = border
         invalidate()
+    }
+
+    fun bindSelection(tool: SelectionTool?, region: Region?, enabled: Boolean) {
+        if (tool != selectionTool || !enabled) selectionGesture = null
+        selectionTool = tool
+        selectionEnabled = enabled
+        if (selectedRegion !== region) {
+            selectedRegion = region
+            selectionOutline = region?.boundaryPath
+        }
+        if (tool != null) contentDescription = "Selection canvas"
+        else if (!samplingColor) contentDescription = "Drawing canvas"
     }
 
     fun resetViewport() {
@@ -93,6 +121,28 @@ internal class PaperView(context: Context) : View(context) {
         canvas.withMatrix(documentToView) {
             drawingRenderer.draw(this, doc, activeLayer, preview)
             drawRect(paperBounds, frame)
+            if (selectionTool != null) drawSelection(this, scale)
+        }
+    }
+
+    private fun drawSelection(canvas: Canvas, scale: Float) {
+        if (dashScale != scale) {
+            dashScale = scale
+            val unit = displayDensity / scale
+            selectionEdge.strokeWidth = 2.5f * unit
+            selectionDash.strokeWidth = 1.5f * unit
+            selectionDash.pathEffect = DashPathEffect(floatArrayOf(5f * unit, 4f * unit), 0f)
+        }
+        val gesture = selectionGesture
+        selectionOutline?.let { path ->
+            canvas.withTranslation(gesture?.offsetX?.toFloat() ?: 0f, gesture?.offsetY?.toFloat() ?: 0f) {
+                drawPath(path, selectionEdge)
+                drawPath(path, selectionDash)
+            }
+        }
+        gesture?.outline?.let { path ->
+            canvas.drawPath(path, selectionEdge)
+            canvas.drawPath(path, selectionDash)
         }
     }
 
@@ -106,7 +156,14 @@ internal class PaperView(context: Context) : View(context) {
             strokeStartAxis = if (verticalRails) event.x else event.y
             parent.requestDisallowInterceptTouchEvent(true)
             mapPoint(event.x, event.y)
-            if (!samplingColor && paperBounds.contains(coordinates[0], coordinates[1]) &&
+            val tool = selectionTool
+            val onPaper = paperBounds.contains(coordinates[0], coordinates[1])
+            selectionStartedOnPaper = tool != null && onPaper && selectionEnabled
+            if (selectionStartedOnPaper && tool != null && tool != SelectionTool.Magic) {
+                selectionGesture = SelectionGesture(tool, Point(coordinates[0], coordinates[1]),
+                    doc.width, doc.height, selectedRegion)
+            }
+            if (tool == null && !samplingColor && onPaper &&
                 doc.layers.any { it.id == activeLayer && it.visible && !it.locked }) {
                 preview = Stroke(brush, points)
                 addPoint(event.x, event.y, event.pressure, event.getToolType(0))
@@ -119,6 +176,7 @@ internal class PaperView(context: Context) : View(context) {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 touch.pointerDown(event)
                 clearStroke()
+                selectionGesture = null
             }
             MotionEvent.ACTION_POINTER_UP -> touch.pointerUp(event)
             MotionEvent.ACTION_MOVE -> {
@@ -126,6 +184,14 @@ internal class PaperView(context: Context) : View(context) {
                 if (touch.maxPointers == 1 && preview != null) {
                     appendMotion(event)
                     updateRailVisibility(if (verticalRails) event.x else event.y)
+                }
+                selectionGesture?.let { gesture ->
+                    if (selectionTool == SelectionTool.Lasso) {
+                        for (index in 0 until event.historySize) {
+                            gesture.update(documentPoint(event.getHistoricalX(index), event.getHistoricalY(index)))
+                        }
+                    }
+                    gesture.update(documentPoint(event.x, event.y))
                 }
             }
             MotionEvent.ACTION_UP -> {
@@ -135,6 +201,15 @@ internal class PaperView(context: Context) : View(context) {
                         2 -> onUndo()
                         3 -> onRedo()
                         else -> Unit
+                    }
+                    selectionTool != null && selectionEnabled && selectionStartedOnPaper -> {
+                        val point = documentPoint(event.x, event.y)
+                        if (selectionTool == SelectionTool.Magic && gesture == 1 && paperBounds.contains(point.x, point.y)) {
+                            onMagicSelect(point)
+                        } else selectionGesture?.let { selection ->
+                            selection.update(point)
+                            selection.finish()?.let { onSelectArea(it, selectionTool == SelectionTool.MoveOutline) }
+                        }
                     }
                     samplingColor && gesture == 1 -> {
                         mapPoint(event.x, event.y)
@@ -150,10 +225,12 @@ internal class PaperView(context: Context) : View(context) {
                     }
                 }
                 clearStroke()
+                selectionGesture = null
                 parent.requestDisallowInterceptTouchEvent(false)
             }
             MotionEvent.ACTION_CANCEL -> {
                 clearStroke()
+                selectionGesture = null
                 parent.requestDisallowInterceptTouchEvent(false)
             }
         }
@@ -184,6 +261,11 @@ internal class PaperView(context: Context) : View(context) {
         coordinates[0] = x
         coordinates[1] = y
         viewToDocument.mapPoints(coordinates)
+    }
+
+    private fun documentPoint(x: Float, y: Float): Point {
+        mapPoint(x, y)
+        return Point(coordinates[0], coordinates[1])
     }
 
     private fun clearStroke() {

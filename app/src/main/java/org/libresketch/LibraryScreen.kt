@@ -131,7 +131,7 @@ internal fun LibraryScreen(
     }
     studio.photoDraft?.let { draft ->
         ImageLayerEditor(draft, draft.layers.single(), studio::cancelPhoto,
-            creatingFromPhoto = true, applying = studio.busy) { studio.createFromPhoto(it.crop) }
+            creatingFromPhoto = true, applying = studio.busy) { studio.createFromPhoto(it.placements.getValue(it.activeLayer)) }
     }
 }
 
