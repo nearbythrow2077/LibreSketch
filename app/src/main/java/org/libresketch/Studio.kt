@@ -406,10 +406,22 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         val index = (1..MAX_LAYERS).first { n -> drawing.layers.none { it.name == "Layer $n" } }
         val layer = Layer(name = if (image == null) "Layer $index" else "Imported image",
             image = image, placement = placement)
-        val above = drawing.layers.indexOfFirst { it.id == activeLayer }.let { if (it < 0) drawing.layers.size else it + 1 }
-        edit { it.copy(layers = it.layers.toMutableList().apply { add(above, layer) }) }
+        edit { it.insertAbove(activeLayer, layer) }
         selectLayer(layer.id)
         return layer.id
+    }
+
+    fun applyText(layer: Layer) {
+        val drawing = document ?: return
+        val existing = drawing.layers.firstOrNull { it.id == layer.id }
+        if (existing != null) {
+            if (existing.locked || existing.text == null) return
+            changeLayer(layer.id) { it.copy(text = layer.text) }
+        } else {
+            if (drawing.layers.size >= MAX_LAYERS) return
+            edit { it.insertAbove(activeLayer, layer) }
+        }
+        selectLayer(layer.id)
     }
 
     fun duplicateLayer(id: String) {

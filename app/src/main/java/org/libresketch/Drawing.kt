@@ -65,6 +65,11 @@ internal data class Drawing(
     val layers: List<Layer> = listOf(Layer()),
 )
 
+internal fun Drawing.insertAbove(activeId: String, layer: Layer): Drawing {
+    val index = layers.indexOfFirst { it.id == activeId }
+    return copy(layers = layers.toMutableList().apply { add(if (index < 0) size else index + 1, layer) })
+}
+
 internal class DrawingRenderer(interactive: Boolean = false) {
     private val mark = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
     private val images = CroppedImages()
