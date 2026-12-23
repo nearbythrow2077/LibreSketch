@@ -66,6 +66,7 @@ internal class PaperView(context: Context) : View(context) {
     var onUndo: () -> Unit = {}
     var onRedo: () -> Unit = {}
     var onColorSampled: (Int) -> Unit = {}
+    var onViewportChanged: (Boolean) -> Unit = {}
     var onRailsHidden: (Int) -> Unit = {}
     var onSelectArea: (Region, Boolean) -> Unit = { _, _ -> }
     var onMagicSelect: (Point) -> Unit = {}
@@ -101,6 +102,7 @@ internal class PaperView(context: Context) : View(context) {
         rotation = 0f
         offsetX = 0f
         offsetY = 0f
+        onViewportChanged(false)
         invalidate()
     }
 
@@ -299,7 +301,7 @@ internal class PaperView(context: Context) : View(context) {
     }
 
     private fun transformViewport(doc: Drawing, from: Pinch, to: Pinch) {
-        val nextZoom = (zoom * to.length / from.length).coerceIn(1f, 6f)
+        val nextZoom = (zoom * to.length / from.length).coerceIn(0.25f, 6f)
         val ratio = nextZoom / zoom
         val turn = if (rotateCanvas) to.angle - from.angle else 0f
         val x = (width / 2f + offsetX - from.x) * ratio
@@ -315,6 +317,7 @@ internal class PaperView(context: Context) : View(context) {
             offsetX = offsetX.coerceIn(-limitX, limitX)
             offsetY = offsetY.coerceIn(-limitY, limitY)
         }
+        onViewportChanged(zoom != 1f || rotation != 0f || offsetX != 0f || offsetY != 0f)
     }
 
     private fun updateViewport(doc: Drawing): Float {
