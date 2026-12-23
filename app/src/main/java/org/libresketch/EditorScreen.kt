@@ -292,9 +292,8 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
             }
 
             if (showReset && !samplingColor && !selecting && !layers && !brushPanel && hiddenRails == 0) {
-                val top = if (sideRails || focus) 8.dp else 64.dp
-                val end = if (sideRails && !focus) 68.dp else 8.dp
-                EditorToolHint("Fit canvas", Modifier.align(Alignment.TopEnd).padding(top = top, end = end)) {
+                val edge = if (sideRails) Alignment.BottomCenter else Alignment.CenterEnd
+                EditorToolHint("Fit canvas", Modifier.align(edge).padding(8.dp)) {
                     FilledTonalIconButton(onClick = { paper?.resetViewport() }) {
                         Icon(painterResource(R.drawable.ic_fit_canvas), "Fit canvas and reset rotation")
                     }
