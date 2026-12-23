@@ -85,16 +85,26 @@ internal class DrawingRenderer(interactive: Boolean = false) {
 
     fun draw(canvas: Canvas, drawing: Drawing, activeLayer: String? = null, preview: Stroke? = null,
         transform: Matrix? = null) {
+        render(canvas, drawing, activeLayer, preview, transform, freshBitmap = false)
+    }
+
+    private fun render(canvas: Canvas, drawing: Drawing, activeLayer: String?, preview: Stroke?,
+        transform: Matrix?, freshBitmap: Boolean) {
         val clip = canvas.save()
         canvas.clipRect(0f, 0f, drawing.width.toFloat(), drawing.height.toFloat())
-        canvas.drawColor(drawing.paper)
+        // A newly allocated transparent bitmap can itself isolate the first layer's eraser.
+        // Composite the paper behind it before drawing the rest of the stack.
+        val backgroundLayer = if (!freshBitmap) null else drawing.layers.firstOrNull()?.takeIf {
+            it.visible && it.opacity == 1f && it.blend == LayerBlend.Normal && hasEraser(it)
+        }
+        if (backgroundLayer == null) canvas.drawColor(drawing.paper)
         if (Build.VERSION.SDK_INT >= 29) hardware?.retain(drawing.layers)
         for (layer in drawing.layers) {
             if (!layer.visible || layer.opacity <= 0f) continue
             val pending = preview.takeIf { layer.id == activeLayer }
             val isolated = layer.blend != LayerBlend.Normal || layer.opacity < 1f ||
                 pending?.brush?.tool == Tool.Eraser ||
-                (hardware == null || !canvas.isHardwareAccelerated) && hasEraser(layer)
+                layer !== backgroundLayer && (hardware == null || !canvas.isHardwareAccelerated) && hasEraser(layer)
             val checkpoint = if (isolated) {
                 composite.alpha = (layer.opacity * 255).toInt()
                 if (Build.VERSION.SDK_INT >= 29) {
@@ -117,6 +127,7 @@ internal class DrawingRenderer(interactive: Boolean = false) {
             }
             pending?.let { stroke(canvas, it) }
             canvas.restoreToCount(checkpoint)
+            if (layer === backgroundLayer) canvas.drawColor(drawing.paper, PorterDuff.Mode.DST_OVER)
         }
         canvas.restoreToCount(clip)
     }
@@ -138,7 +149,7 @@ internal class DrawingRenderer(interactive: Boolean = false) {
             maxOf(1, (drawing.height * scale).toInt()))
         val canvas = Canvas(bitmap)
         canvas.scale(bitmap.width.toFloat() / drawing.width, bitmap.height.toFloat() / drawing.height)
-        draw(canvas, drawing)
+        render(canvas, drawing, null, null, null, freshBitmap = true)
         return bitmap
     }
 
