@@ -42,7 +42,7 @@ internal data class Brush(val tool: Tool = Tool.Pen, val color: Int = Color.rgb(
 internal data class Point(val x: Float, val y: Float, val pressure: Float = 1f)
 internal data class Stroke(val brush: Brush, val points: List<Point>)
 
-internal data class Layer(
+internal data class Layer @JvmOverloads constructor(
     val id: String = newId(),
     val name: String = "Layer 1",
     val visible: Boolean = true,
