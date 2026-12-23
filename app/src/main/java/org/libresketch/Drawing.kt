@@ -35,7 +35,10 @@ internal enum class LayerBlend(val mode: PorterDuff.Mode?) {
     val supported: Boolean get() = this != Multiply || Build.VERSION.SDK_INT >= 29
 }
 
-internal data class Brush(val tool: Tool = Tool.Pen, val color: Int = Color.rgb(45, 54, 60), val width: Float = 12f)
+internal data class Brush(val tool: Tool = Tool.Pen, val color: Int = Color.rgb(45, 54, 60), val width: Float = 12f) {
+    val effectiveAlpha: Int
+        get() = if (tool == Tool.Marker) Color.alpha(color) * 83 / 255 else Color.alpha(color)
+}
 internal data class Point(val x: Float, val y: Float, val pressure: Float = 1f)
 internal data class Stroke(val brush: Brush, val points: List<Point>)
 
@@ -146,8 +149,7 @@ internal class DrawingRenderer(interactive: Boolean = false) {
         val points = stroke.points
         val first = points.firstOrNull() ?: return
         val brush = stroke.brush
-        val alpha = Color.alpha(brush.color)
-        val effectiveAlpha = if (brush.tool == Tool.Marker) alpha * 83 / 255 else alpha
+        val effectiveAlpha = brush.effectiveAlpha
         if (effectiveAlpha == 0) return
         mark.color = brush.color
         val width = brush.width

@@ -63,6 +63,7 @@ import kotlin.math.roundToInt
 internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHostState, exportPicture: (String) -> Unit) {
     var layers by rememberSaveable { mutableStateOf(false) }
     var brushPanel by rememberSaveable { mutableStateOf(false) }
+    var colorTab by rememberSaveable { mutableStateOf(false) }
     var colorPicker by rememberSaveable { mutableStateOf(false) }
     var rename by rememberSaveable { mutableStateOf(false) }
     var clear by rememberSaveable { mutableStateOf(false) }
@@ -195,12 +196,10 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
             }
             EditorRail(!focus && !samplingColor && !selecting && hiddenRails and brushMask == 0,
                 sideRails, first = false, if (sideRails) Modifier.align(Alignment.CenterEnd) else Modifier.align(Alignment.BottomCenter)) {
-                BrushTools(studio)
-                EditorToolHint("Brush settings") {
-                    IconToggleButton(checked = brushPanel, onCheckedChange = { open ->
-                        closeLayers()
-                        brushPanel = open
-                    }) { Icon(painterResource(R.drawable.ic_brush_settings), "Brush settings") }
+                BrushTools(studio) { colors ->
+                    closeLayers()
+                    brushPanel = !brushPanel || colors != colorTab
+                    colorTab = colors
                 }
                 EditorCommandIcon(R.drawable.ic_select_region, "Select area", openSelection)
                 EditorCommandIcon(R.drawable.ic_image, "Import image", addPhoto, drawing.layers.size < MAX_LAYERS)
@@ -237,7 +236,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                     if (layers) {
                         LayerPanel(studio, drawing, addPhoto, editImage, closeLayers,
                             stackHeight = (panelHeight - 112.dp).coerceIn(52.dp, 265.dp))
-                    } else BrushPanel(studio, { colorPicker = true }, {
+                    } else BrushPanel(studio, colorTab, { colorTab = it }, { colorPicker = true }, {
                         brushPanel = false
                         samplingColor = true
                     }, { brushPanel = false })
@@ -418,65 +417,132 @@ private fun EditorCommandIcon(icon: Int, label: String, onClick: () -> Unit, ena
 }
 
 @Composable
-private fun BrushTools(studio: Studio) {
+private fun BrushTools(studio: Studio, togglePanel: (Boolean) -> Unit) {
     Tool.entries.forEach { tool ->
-        EditorToolHint(tool.name) {
+        val active = studio.brush.tool == tool
+        val label = if (active) "${tool.name} settings" else tool.name
+        EditorToolHint(label) {
             val icon = when (tool) {
                 Tool.Pen -> R.drawable.ic_pen
                 Tool.Marker -> R.drawable.ic_marker
                 Tool.Eraser -> R.drawable.ic_eraser
             }
             FilledTonalIconToggleButton(
-                checked = studio.brush.tool == tool,
-                onCheckedChange = { studio.brush = studio.brush.copy(tool = tool) },
-            ) { Icon(painterResource(icon), tool.name, Modifier.size(26.dp)) }
+                checked = active,
+                onCheckedChange = {
+                    if (active) togglePanel(false)
+                    else studio.brush = studio.brush.copy(tool = tool)
+                },
+            ) {
+                Box(contentAlignment = Alignment.BottomEnd) {
+                    Icon(painterResource(icon), label, Modifier.size(26.dp))
+                    if (active) Icon(painterResource(R.drawable.ic_brush_settings), null,
+                        Modifier.size(14.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape))
+                }
+            }
+        }
+    }
+    EditorToolHint("Brush color") {
+        IconButton(onClick = { togglePanel(true) }) {
+            Box(Modifier.size(28.dp).border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                .padding(3.dp).background(Color(studio.brush.color), CircleShape)
+                .semantics { contentDescription = "Brush color #${colorHex(studio.brush.color)}" })
         }
     }
 }
 
 @Composable
-private fun BrushPanel(studio: Studio, customColor: () -> Unit, eyedropper: () -> Unit, close: () -> Unit) {
+private fun BrushPanel(
+    studio: Studio, colors: Boolean, switchTab: (Boolean) -> Unit,
+    customColor: () -> Unit, eyedropper: () -> Unit, close: () -> Unit,
+) {
     val scheme = MaterialTheme.colorScheme
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 6.dp)) {
+    val brush = studio.brush
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Brush settings", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
+                SegmentedButton(!colors, { switchTab(false) }, SegmentedButtonDefaults.itemShape(0, 2),
+                    icon = {}) { Text(brush.tool.name, maxLines = 1) }
+                SegmentedButton(colors, { switchTab(true) }, SegmentedButtonDefaults.itemShape(1, 2),
+                    icon = {}) { Text("Color", maxLines = 1) }
+            }
             EditorCommandIcon(R.drawable.ic_eyedropper, "Sample canvas color", eyedropper)
             EditorCommandIcon(R.drawable.ic_close, "Close brush settings", close)
         }
-        val brush = studio.brush
-        val sample = if (brush.tool == Tool.Eraser) scheme.surface
-            else Color(brush.color).let { if (brush.tool == Tool.Marker) it.copy(alpha = it.alpha * 83f / 255f) else it }
-        Canvas(Modifier.fillMaxWidth().height(44.dp).clip(MaterialTheme.shapes.medium)
-            .background(if (brush.tool == Tool.Eraser) scheme.primaryContainer else scheme.surface)) {
-            val line = androidx.compose.ui.graphics.Path().apply {
-                moveTo(size.width * 0.12f, size.height * 0.64f)
-                cubicTo(size.width * 0.33f, size.height * 0.14f, size.width * 0.38f, size.height * 0.87f,
-                    size.width * 0.58f, size.height * 0.55f)
-                quadraticTo(size.width * 0.73f, size.height * 0.18f, size.width * 0.88f, size.height * 0.43f)
+        val brushScroll = rememberScrollState()
+        val colorScroll = rememberScrollState()
+        Column(Modifier.verticalScroll(if (colors) colorScroll else brushScroll)) {
+            StrokePreview(brush)
+            if (colors) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Palette", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    TextButton(onClick = customColor) { Text("Spectrum & RGB") }
+                }
+                swatches.chunked(4).forEach { row ->
+                    ColorSwatches(row.map { (name, color) -> name to color.toInt() }, studio)
+                }
+                if (studio.recentColors.isNotEmpty()) {
+                    Text("Recent colors", style = MaterialTheme.typography.labelMedium,
+                        color = scheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+                    ColorSwatches(studio.recentColors.map { "#${colorHex(it)}" to it }, studio)
+                }
+            } else {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Tool.entries.forEach { tool ->
+                        FilterChip(brush.tool == tool, { studio.brush = brush.copy(tool = tool) },
+                            label = { Text(tool.name) })
+                    }
+                }
+                BrushSlider("Size", brush.width, 1f..140f, "${brush.width.roundToInt()} px") {
+                    studio.brush = brush.copy(width = it)
+                }
+                val alpha = brush.color ushr 24
+                BrushSlider("Opacity", alpha.toFloat(), 0f..255f, "${(alpha * 100f / 255).roundToInt()}%") {
+                    studio.brush = brush.copy(color = (brush.color and 0xFFFFFF) or (it.roundToInt() shl 24))
+                }
             }
-            drawPath(line, sample, style = androidx.compose.ui.graphics.drawscope.Stroke(
-                width = (brush.width * 0.25f).dp.toPx().coerceAtLeast(1f), cap = androidx.compose.ui.graphics.StrokeCap.Round))
         }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Size", style = MaterialTheme.typography.labelLarge)
-            Slider(brush.width, { studio.brush = brush.copy(width = it) }, valueRange = 1f..140f,
-                modifier = Modifier.weight(1f).semantics { contentDescription = "Brush size" })
-            Text("${brush.width.roundToInt()} px", style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun BrushSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>,
+    display: String, change: (Float) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(label, Modifier.widthIn(min = 52.dp), style = MaterialTheme.typography.labelLarge)
+        Slider(value, change, valueRange = range,
+            modifier = Modifier.weight(1f).semantics { contentDescription = "Brush $label" })
+        Text(display, Modifier.widthIn(min = 42.dp), style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun StrokePreview(brush: Brush) {
+    val scheme = MaterialTheme.colorScheme
+    val eraser = brush.tool == Tool.Eraser
+    val sample = (if (eraser) scheme.surface else Color(brush.color)).copy(alpha = brush.effectiveAlpha / 255f)
+    val backdrop = if (eraser) scheme.primary
+        else if (android.graphics.Color.luminance(brush.color) > 0.45f) Color(0xFF343940) else Color(0xFFF5F5F5)
+    Canvas(Modifier.fillMaxWidth().height(78.dp).clip(MaterialTheme.shapes.medium)
+        .background(backdrop)) {
+        val line = androidx.compose.ui.graphics.Path().apply {
+            moveTo(size.width * 0.12f, size.height * 0.64f)
+            cubicTo(size.width * 0.33f, size.height * 0.14f, size.width * 0.38f, size.height * 0.87f,
+                size.width * 0.58f, size.height * 0.55f)
+            quadraticTo(size.width * 0.73f, size.height * 0.18f, size.width * 0.88f, size.height * 0.43f)
         }
-        ColorSwatches(swatches.map { (name, color) -> name to color.toInt() }, studio)
-        if (studio.recentColors.isNotEmpty()) {
-            Text("Recent colors", style = MaterialTheme.typography.labelMedium)
-            ColorSwatches(studio.recentColors.map { "#${colorHex(it)}" to it }, studio)
-        }
-        TextButton(onClick = customColor) { Text("Custom color") }
+        drawPath(line, sample, style = androidx.compose.ui.graphics.drawscope.Stroke(
+            width = (brush.width * 0.25f).dp.toPx().coerceAtLeast(1f), cap = androidx.compose.ui.graphics.StrokeCap.Round))
     }
 }
 
 @Composable
 private fun ColorSwatches(colors: List<Pair<String, Int>>, studio: Studio) {
     val scheme = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
         colors.forEach { (name, color) ->
             val active = studio.brush.color == color && studio.brush.tool != Tool.Eraser
             Box(
