@@ -29,6 +29,12 @@ Use Android Studio with its bundled JDK 25, Android SDK Platform 37.0 and Build 
 
 The debug APK is in `app/build/outputs/apk/debug/app-debug.apk`. LibreSketch requires Android 9 (API 28) or later.
 
+### Optimized release
+
+Run `./gradlew :app:assembleRelease :app:lintRelease` to build and check the universal APK. R8 removes unused code and resources in release builds. Debug builds keep their normal debugging support.
+
+Sign `app/build/outputs/apk/release/app-release-unsigned.apk` with the existing release key before distribution. Archive `app/build/outputs/mapping/release/mapping.txt` with each build so you can retrace obfuscated stack traces.
+
 ## License
 
 LibreSketch is licensed under the [GNU Affero General Public License, version 3 or later](LICENSE), SPDX `AGPL-3.0-or-later`.
