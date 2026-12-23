@@ -2,7 +2,7 @@
 
 LibreSketch is an offline drawing studio for Android. Its Material 3 interface uses Everforest Light and Tokyo Night, with an appearance setting for either palette or the system preference.
 
-- Start with a canvas preset, custom pixel dimensions, or a cropped photo. Swap the canvas dimensions in the size picker. LibreSketch assigns a name automatically, and wide canvases request landscape on phones.
+- Tap **+** in the gallery to start a new drawing, choose a photo or take one with the system camera. Crop a photo before drawing on it. Swap the canvas dimensions in the size picker. LibreSketch assigns a name automatically, and wide canvases request landscape on phones.
 - Tap the active pen, marker or eraser again to preview the stroke and adjust size and opacity. Tap the color circle for swatches and recent colors. Use the eyedropper to sample the canvas or **Spectrum & RGB** for precise color and alpha values. Compatible styluses supply pressure.
 - Pinch to zoom, drag with two fingers to pan, or twist to rotate the canvas. Use **Options → Fit canvas** to reset it. Under **Canvas gestures**, enable two- and three-finger taps for undo and redo or turn off canvas rotation.
 - The editor moves its tool rails to the sides in landscape. Rails can slide away as a stroke approaches them on a zoomed canvas. Use the focus icon to hide both rails.
