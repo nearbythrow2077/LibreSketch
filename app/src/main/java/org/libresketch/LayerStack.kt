@@ -36,7 +36,7 @@ private data class LayerDrag(val id: String, val start: Int, val offset: Float =
 
 @Composable
 internal fun LayerStack(
-    studio: Studio, drawing: Drawing, maxHeight: Dp, editImage: () -> Unit, rename: (Layer) -> Unit,
+    studio: Studio, drawing: Drawing, maxHeight: Dp, editContent: () -> Unit, rename: (Layer) -> Unit,
 ) {
     val layers = drawing.layers.asReversed()
     val scroll = rememberScrollState()
@@ -121,7 +121,7 @@ internal fun LayerStack(
                             Icon(painterResource(if (layer.visible) R.drawable.ic_visible else R.drawable.ic_hidden),
                                 if (layer.visible) "Hide ${layer.name}" else "Show ${layer.name}")
                         }
-                        LayerOptions(studio, layer, index, layers.size, options, { options = it }, editImage,
+                        LayerOptions(studio, layer, index, layers.size, options, { options = it }, editContent,
                             { rename(layer) }, mergeDestination(drawing.layers, layer.id))
                     }
                 }
@@ -146,7 +146,7 @@ private fun LayerThumbnail(studio: Studio, drawing: Drawing, layer: Layer) {
 @Composable
 private fun LayerOptions(
     studio: Studio, layer: Layer, index: Int, count: Int, open: Boolean, show: (Boolean) -> Unit,
-    editImage: () -> Unit, rename: () -> Unit, mergeTarget: Layer?,
+    editContent: () -> Unit, rename: () -> Unit, mergeTarget: Layer?,
 ) {
     var blending by remember { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
@@ -156,8 +156,9 @@ private fun LayerOptions(
             Icon(painterResource(R.drawable.ic_more), "Options for ${layer.name}")
         }
         DropdownMenu(open, { show(false) }) {
-            if (layer.image != null) DropdownMenuItem(text = { Text("Edit image") },
-                onClick = { show(false); editImage() }, enabled = !layer.locked)
+            if (layer.image != null || layer.text != null) DropdownMenuItem(
+                text = { Text(if (layer.text == null) "Edit image" else "Edit text") },
+                onClick = { show(false); editContent() }, enabled = !layer.locked)
             DropdownMenuItem(text = { Text("Rename") }, onClick = { show(false); rename() })
             DropdownMenuItem(text = { Text("Duplicate") }, onClick = { show(false); studio.duplicateLayer(layer.id) },
                 enabled = count < MAX_LAYERS)

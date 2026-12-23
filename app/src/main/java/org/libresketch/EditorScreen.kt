@@ -70,6 +70,8 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
     var colorPicker by rememberSaveable { mutableStateOf(false) }
     var rename by rememberSaveable { mutableStateOf(false) }
     var clear by rememberSaveable { mutableStateOf(false) }
+    var editingText by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var addingText by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var transformId by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
     var imageEditorId by rememberSaveable { mutableStateOf<String?>(null) }
     var imageEditorMode by rememberSaveable { mutableStateOf(ImageEditMode.Crop) }
@@ -214,7 +216,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                         active == null -> Unit
                         active.locked -> studio.message = "Unlock the layer to transform it."
                         !active.visible || active.opacity == 0f -> studio.message = "Show the layer before transforming it."
-                        active.strokes.isNotEmpty() -> transformId = active.id
+                        active.text != null || active.strokes.isNotEmpty() -> transformId = active.id
                         active.image != null -> {
                             imageEditorMode = ImageEditMode.Transform
                             imageEditorId = active.id
@@ -222,6 +224,25 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                         else -> studio.message = "Draw or import an image on this layer first."
                     }
                 })
+                val canAdd = drawing.layers.size < MAX_LAYERS
+                val canEditText = active?.text != null && !active.locked
+                val openText: (Boolean) -> Unit = { create ->
+                    closeLayers()
+                    brushPanel = false
+                    addingText = create
+                    editingText = true
+                }
+                Box {
+                    var menu by remember { mutableStateOf(false) }
+                    EditorCommandIcon(R.drawable.ic_text, "Text", {
+                        if (canEditText) menu = true else openText(true)
+                    }, enabled = canEditText || canAdd)
+                    DropdownMenu(menu, { menu = false }) {
+                        DropdownMenuItem(text = { Text("Edit text") }, onClick = { menu = false; openText(false) })
+                        DropdownMenuItem(text = { Text("Add text") }, enabled = canAdd,
+                            onClick = { menu = false; openText(true) })
+                    }
+                }
                 EditorCommandIcon(R.drawable.ic_select_region, "Select area", openSelection)
                 EditorCommandIcon(R.drawable.ic_image, "Import image", addPhoto, drawing.layers.size < MAX_LAYERS)
             }
@@ -255,7 +276,13 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                     shadowElevation = 6.dp,
                 ) {
                     if (layers) {
-                        LayerPanel(studio, drawing, addPhoto, editImage, closeLayers,
+                        LayerPanel(studio, drawing, addPhoto, {
+                            if (active?.text != null) {
+                                closeLayers()
+                                addingText = false
+                                editingText = true
+                            } else editImage()
+                        }, closeLayers,
                             stackHeight = (panelHeight - 112.dp).coerceIn(52.dp, 265.dp))
                     } else BrushPanel(studio, colorTab, { colorTab = it }, { colorPicker = true }, {
                         brushPanel = false
@@ -298,6 +325,13 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                         Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelMedium)
                 }
             }
+        }
+    }
+    if (editingText) {
+        TextEditor(drawing, studio.activeLayer, if (addingText) null else active, studio.brush.color,
+            dismiss = { editingText = false }) {
+            studio.applyText(it)
+            editingText = false
         }
     }
     studio.selectionDraft?.let { draft ->
@@ -614,7 +648,7 @@ private fun ColorSwatches(colors: List<Pair<String, Int>>, studio: Studio) {
 
 @Composable
 private fun LayerPanel(
-    studio: Studio, drawing: Drawing, importImage: () -> Unit, editImage: () -> Unit,
+    studio: Studio, drawing: Drawing, importImage: () -> Unit, editContent: () -> Unit,
     close: () -> Unit, stackHeight: androidx.compose.ui.unit.Dp,
 ) {
     var renameId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -626,7 +660,7 @@ private fun LayerPanel(
             EditorCommandIcon(R.drawable.ic_add, "Add layer", { studio.addLayer() }, drawing.layers.size < MAX_LAYERS)
             EditorCommandIcon(R.drawable.ic_close, "Close layers", close)
         }
-        LayerStack(studio, drawing, stackHeight, editImage) { renameId = it.id }
+        LayerStack(studio, drawing, stackHeight, editContent) { renameId = it.id }
         active?.let { layer ->
             val opacity = studio.opacityPreview?.takeIf { it.first == layer.id }?.second ?: layer.opacity
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -655,7 +689,7 @@ private fun LayerPanel(
 }
 
 @Composable
-private fun ColorDialog(original: Int, dismiss: () -> Unit, select: (Int) -> Unit) {
+internal fun ColorDialog(original: Int, dismiss: () -> Unit, title: String = "Brush color", select: (Int) -> Unit) {
     var color by rememberSaveable { mutableIntStateOf(original) }
     var hex by rememberSaveable { mutableStateOf(colorHex(original)) }
     var spectrum by rememberSaveable { mutableStateOf(true) }
@@ -665,7 +699,7 @@ private fun ColorDialog(original: Int, dismiss: () -> Unit, select: (Int) -> Uni
     }
     val hexValid = hex.length == 6 || hex.length == 8
     AlertDialog(
-        onDismissRequest = dismiss, title = { Text("Brush color") },
+        onDismissRequest = dismiss, title = { Text(title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Canvas(Modifier.fillMaxWidth().height(36.dp).clip(MaterialTheme.shapes.small)
