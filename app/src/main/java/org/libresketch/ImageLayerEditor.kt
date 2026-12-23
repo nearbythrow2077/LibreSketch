@@ -37,6 +37,7 @@ internal fun ImageLayerEditor(
     creatingFromPhoto: Boolean = false,
     placingSelection: Boolean = false,
     applying: Boolean = false,
+    frame: LayerTransform? = null,
     apply: (ImageEdits) -> Unit,
 ) {
     var selectedId by rememberSaveable(initialLayer.id) { mutableStateOf(initialLayer.id) }
@@ -49,20 +50,20 @@ internal fun ImageLayerEditor(
     val layersById = remember(drawing.layers) { drawing.layers.associateBy { it.id } }
     val orderIds = order.takeIf { it.size == drawing.layers.size && it.toSet() == layersById.keys }
         ?: layersById.keys.toList()
-    val preview = drawing.copy(layers = orderIds.map { id ->
+    val preview = if (frame != null) drawing else drawing.copy(layers = orderIds.map { id ->
         val entry = layersById.getValue(id)
         drafts[id]?.let { entry.copy(placement = it) } ?: entry
     })
-    val placement = drafts[layer.id] ?: layer.placement
+    val placement = drafts[layer.id] ?: frame?.initial ?: layer.placement
     val crop = placement.crop
     var shape by rememberSaveable(layer.id) { mutableStateOf(crop?.shape ?: CropShape.Rectangle) }
     var feather by remember(crop?.featherPx, layer.id) { mutableFloatStateOf((crop?.featherPx ?: 0).toFloat()) }
     val savePlacement: (ImagePlacement) -> Unit = { value -> drafts = drafts + (layer.id to value) }
     val accent = MaterialTheme.colorScheme.primary.toArgb()
     val backdrop = MaterialTheme.colorScheme.surfaceContainerHighest
-    val image = requireNotNull(layer.image)
+    val image = layer.image
     val rotate: (Int) -> Unit = { turn ->
-        val pivot = placement.visibleCenter(image, drawing.width, drawing.height)
+        val pivot = frame?.center(placement) ?: placement.visibleCenter(requireNotNull(image), drawing.width, drawing.height)
         savePlacement(placement.transformed(drawing.width, drawing.height, pivot, pivot,
             placement.scale, placement.rotation + turn))
     }
@@ -72,6 +73,7 @@ internal fun ImageLayerEditor(
             topBar = {
                 TopAppBar(
                     title = { Text(when {
+                        frame != null -> "Transform layer"
                         creatingFromPhoto -> "Crop photo"
                         placingSelection -> "Place selection"
                         else -> "Edit image"
@@ -91,7 +93,7 @@ internal fun ImageLayerEditor(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (!creatingFromPhoto && !placingSelection) ImageEditMode.entries.forEach { option ->
+                    if (frame == null && !creatingFromPhoto && !placingSelection) ImageEditMode.entries.forEach { option ->
                         FilterChip(mode == option, {
                             savePlacement(placement.withFeather(feather))
                             mode = option
@@ -113,12 +115,13 @@ internal fun ImageLayerEditor(
                     TextButton(onClick = {
                         savePlacement(when {
                             mode == ImageEditMode.Crop -> placement.copy(crop = null)
+                            frame != null -> frame.initial
                             placingSelection -> initialLayer.placement
                             else -> ImagePlacement(crop = crop)
                         })
                     }) { Text(if (mode == ImageEditMode.Crop) "Clear crop" else "Reset transform") }
                 }
-                if (mode == ImageEditMode.Transform && !placingSelection) {
+                if (frame == null && mode == ImageEditMode.Transform && !placingSelection) {
                     ImageLayerControls(preview.layers, layer, { selectedId = it }) { offset ->
                         val index = orderIds.indexOf(layer.id)
                         order = buildList {
@@ -126,7 +129,7 @@ internal fun ImageLayerEditor(
                             add(index + offset, removeAt(index))
                         }
                     }
-                } else if (mode == ImageEditMode.Crop && !creatingFromPhoto) {
+                } else if (mode == ImageEditMode.Crop && !creatingFromPhoto && image != null) {
                     Row(
                         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -168,7 +171,7 @@ internal fun ImageLayerEditor(
                     modifier = Modifier.weight(1f).fillMaxWidth().background(backdrop),
                     factory = { ImageEditView(it) },
                     update = {
-                        it.bind(preview, layer, placement, mode, shape, accent)
+                        it.bind(preview, layer, placement, mode, shape, accent, frame)
                         it.onChange = savePlacement
                         it.onLayerPicked = { id -> if (!placingSelection) selectedId = id }
                     },

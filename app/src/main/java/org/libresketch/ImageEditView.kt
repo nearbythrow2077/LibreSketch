@@ -41,6 +41,7 @@ internal class ImageEditView(context: Context) : View(context) {
     private val coordinates = FloatArray(2)
 
     private var document: Drawing? = null
+    private var frame: LayerTransform? = null
     private var layer: Layer? = null
     private var placement = ImagePlacement()
     private var mode = ImageEditMode.Crop
@@ -64,7 +65,9 @@ internal class ImageEditView(context: Context) : View(context) {
         guide.strokeWidth = 2f * density
     }
 
-    fun bind(drawing: Drawing, selected: Layer, value: ImagePlacement, editMode: ImageEditMode, cropShape: CropShape, accent: Int) {
+    fun bind(drawing: Drawing, selected: Layer, value: ImagePlacement, editMode: ImageEditMode, cropShape: CropShape, accent: Int,
+        transform: LayerTransform? = null) {
+        frame = transform
         if (layer?.id != selected.id || mode != editMode || shape != cropShape) clearGesture()
         document = drawing
         layer = selected
@@ -80,19 +83,20 @@ internal class ImageEditView(context: Context) : View(context) {
         super.onDraw(canvas)
         val drawing = document ?: return
         val selected = layer ?: return
-        val bitmap = selected.image ?: return
+        val bitmap = selected.image
         if (mode == ImageEditMode.Crop) {
+            if (bitmap == null) return
             if (fitCrop(bitmap) > 0f) drawCrop(canvas, bitmap)
         } else {
             val scale = fitDrawing(drawing)
             if (scale <= 0f) return
             val preview = drawing.copy(layers = drawing.layers.map {
-                if (it.id == selected.id) it.copy(placement = placement, visible = true,
+                if (it.id == selected.id) it.copy(placement = if (frame == null) placement else it.placement, visible = true,
                     opacity = if (it.opacity == 0f) 1f else it.opacity) else it
             })
             canvas.withTranslation(bounds.left, bounds.top) {
                 scale(scale, scale)
-                renderer.draw(this, preview)
+                renderer.draw(this, preview, selected.id, transform = frame?.matrix(placement))
             }
             val corners = transformCorners(drawing, bitmap, scale)
             outline.apply {
@@ -145,7 +149,7 @@ internal class ImageEditView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val drawing = document ?: return false
         val selected = layer ?: return false
-        val image = selected.image ?: return false
+        val image = selected.image
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
             clearGesture()
@@ -157,6 +161,7 @@ internal class ImageEditView(context: Context) : View(context) {
         if (action == MotionEvent.ACTION_MOVE && distance(down, Point(event.x, event.y)) >= slop) moved = true
         if (action == MotionEvent.ACTION_POINTER_DOWN) moved = true
         if (mode == ImageEditMode.Crop) {
+            if (image == null) return false
             val scale = fitCrop(image)
             if (scale > 0f) cropTouch(event, image, scale)
         } else {
@@ -207,15 +212,15 @@ internal class ImageEditView(context: Context) : View(context) {
         }
     }
 
-    private fun transformTouch(event: MotionEvent, drawing: Drawing, selected: Layer, image: Bitmap, scale: Float) {
+    private fun transformTouch(event: MotionEvent, drawing: Drawing, selected: Layer, image: Bitmap?, scale: Float) {
         fun point(index: Int) = Point((event.getX(index) - bounds.left) / scale, (event.getY(index) - bounds.top) / scale)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val corners = transformCorners(drawing, image, scale)
                 corner = (0..6 step 2).any { hypot(event.x - corners[it], event.y - corners[it + 1]) <= 22f * density }
                 val touch = point(0)
-                val local = imagePoint(image, drawing, placement, touch)
-                movable = corner || local != null &&
+                val local = image?.let { imagePoint(it, drawing, placement, touch) }
+                movable = frame != null || corner || local != null &&
                     (placement.crop?.takeUnless { it.inverted }?.bounds() ?: unitBounds).contains(local.x, local.y)
                 previous = touch
             }
@@ -247,15 +252,15 @@ internal class ImageEditView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP -> {
                 if (moved && movable) dragImage(drawing, image, point(0))
-                else if (!moved && !corner) imageAt(drawing, point(0))?.takeUnless { it == selected.id }?.let(onLayerPicked)
+                else if (frame == null && !moved && !corner) imageAt(drawing, point(0))?.takeUnless { it == selected.id }?.let(onLayerPicked)
             }
         }
     }
 
-    private fun dragImage(drawing: Drawing, image: Bitmap, current: Point) {
+    private fun dragImage(drawing: Drawing, image: Bitmap?, current: Point) {
         previous?.takeUnless { it == current }?.let { old ->
             if (corner) {
-                val center = placement.visibleCenter(image, drawing.width, drawing.height)
+                val center = frame?.center(placement) ?: placement.visibleCenter(requireNotNull(image), drawing.width, drawing.height)
                 val oldDistance = distance(center, old)
                 if (oldDistance > 0.5f) changeTransform(drawing, center, center,
                     distance(center, current) / oldDistance, angle(center, current) - angle(center, old))
@@ -324,11 +329,12 @@ internal class ImageEditView(context: Context) : View(context) {
 
     private fun cropPoint(x: Float, y: Float) = map(viewToCrop, x, y)
 
-    private fun transformCorners(drawing: Drawing, image: Bitmap, scale: Float): FloatArray {
-        val crop = placement.crop?.takeUnless { it.inverted }?.bounds() ?: unitBounds
+    private fun transformCorners(drawing: Drawing, image: Bitmap?, scale: Float): FloatArray {
+        val crop = frame?.bounds ?: placement.crop?.takeUnless { it.inverted }?.bounds() ?: unitBounds
         val corners = floatArrayOf(crop.left, crop.top, crop.right, crop.top,
             crop.right, crop.bottom, crop.left, crop.bottom)
-        placement.matrix(image, drawing.width, drawing.height).apply {
+        val matrix = frame?.matrix(placement) ?: placement.matrix(requireNotNull(image), drawing.width, drawing.height)
+        matrix.apply {
             postScale(scale, scale)
             postTranslate(bounds.left, bounds.top)
             mapPoints(corners)

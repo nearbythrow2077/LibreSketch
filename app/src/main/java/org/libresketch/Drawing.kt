@@ -77,7 +77,8 @@ internal class DrawingRenderer(interactive: Boolean = false) {
     private val legacyBlend = LayerBlend.entries.associateWith { it.mode?.let(::PorterDuffXfermode) }
     private val hardware = if (interactive && Build.VERSION.SDK_INT >= 29) HardwareLayers() else null
 
-    fun draw(canvas: Canvas, drawing: Drawing, activeLayer: String? = null, preview: Stroke? = null) {
+    fun draw(canvas: Canvas, drawing: Drawing, activeLayer: String? = null, preview: Stroke? = null,
+        transform: Matrix? = null) {
         val clip = canvas.save()
         canvas.clipRect(0f, 0f, drawing.width.toFloat(), drawing.height.toFloat())
         canvas.drawColor(drawing.paper)
@@ -102,6 +103,7 @@ internal class DrawingRenderer(interactive: Boolean = false) {
             } else {
                 canvas.save()
             }
+            if (transform != null && layer.id == activeLayer) canvas.concat(transform)
             if (hardware != null && canvas.isHardwareAccelerated && Build.VERSION.SDK_INT >= 29) {
                 hardware.draw(canvas, drawing, layer, ::drawContent)
             } else {
@@ -207,6 +209,7 @@ private class HardwareLayers {
         if (cached == null || cached.layer.strokes !== layer.strokes || cached.layer.image !== layer.image ||
             cached.layer.placement != layer.placement || cached.width != drawing.width || cached.height != drawing.height ||
             !node.hasDisplayList()) {
+            node.setClipToBounds(false)
             node.setPosition(0, 0, drawing.width, drawing.height)
             val recording = node.beginRecording()
             try {
