@@ -578,6 +578,13 @@ private fun LayerPanel(
             val opacity = studio.opacityPreview?.takeIf { it.first == layer.id }?.second ?: layer.opacity
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                IconToggleButton(checked = layer.locked, onCheckedChange = {
+                    studio.cancelOpacityPreview()
+                    studio.toggleLock(layer.id)
+                }) {
+                    Icon(painterResource(if (layer.locked) R.drawable.ic_lock else R.drawable.ic_unlock),
+                        if (layer.locked) "Unlock ${layer.name}" else "Lock ${layer.name}")
+                }
                 Text("Opacity", style = MaterialTheme.typography.labelLarge)
                 Slider(opacity, { studio.previewOpacity(layer.id, it) }, enabled = !layer.locked,
                     modifier = Modifier.weight(1f).semantics { contentDescription = "Layer opacity" },
