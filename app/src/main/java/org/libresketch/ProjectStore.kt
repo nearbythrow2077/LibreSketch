@@ -51,11 +51,18 @@ internal class ProjectStore(private val context: Context) {
             val name = input.readUTF()
             val visible = input.readBoolean()
             val opacity = input.readFloat().also { require(it in 0f..1f) }
+            val text = if (version >= TEXT_VERSION && input.readBoolean()) {
+                TextLabel(
+                    input.readUTF(), Lettering.valueOf(input.readUTF()), input.readInt(), input.readInt(),
+                    input.readBoolean(), input.readBoolean(), input.readBoolean(), input.readBoolean(),
+                    Justification.valueOf(input.readUTF()), input.readInt(),
+                )
+            } else null
             val imageLimit = if (version >= FULL_SIZE_IMAGE_VERSION) MAX_FULL_SIZE_IMAGE_BYTES else MAX_IMAGE_BYTES
             val bytes = input.readInt().bounded(0, imageLimit)
             val bitmap = if (bytes == 0) null else decodeImage(ByteArray(bytes).also(input::readFully), version)
             val placement = if (version >= 2 && input.readBoolean()) {
-                require(bitmap != null)
+                require(bitmap != null || text != null)
                 readPlacement(input, version)
             } else ImagePlacement()
             val locked = version >= 4 && input.readBoolean()
@@ -71,7 +78,7 @@ internal class ProjectStore(private val context: Context) {
                         input.readFloat().also { require(it in 0.15f..1f) })
                 })
             }
-            Layer(layerId, name, visible, opacity, bitmap, strokes, placement, locked, blend)
+            Layer(layerId, name, visible, opacity, bitmap, strokes, placement, locked, blend, text)
         }
         require(input.read() == -1)
         Drawing(id, summary.title, summary.modified, summary.width, summary.height, paper, layers)
@@ -96,6 +103,7 @@ internal class ProjectStore(private val context: Context) {
     private fun writeDrawing(drawing: Drawing, output: DataOutputStream) {
         val imagePlacements = drawing.layers.filter { it.image != null }.map { it.placement }
         val version = when {
+            drawing.layers.any { it.text != null } -> TEXT_VERSION
             drawing.layers.any { it.image?.let { image -> maxOf(image.width, image.height) > MAX_IMAGE_SIDE } == true } ->
                 FULL_SIZE_IMAGE_VERSION
             drawing.layers.any { it.locked || it.blend != LayerBlend.Normal || it.placement.flipped } -> 4
@@ -117,13 +125,28 @@ internal class ProjectStore(private val context: Context) {
             output.writeUTF(layer.name)
             output.writeBoolean(layer.visible)
             output.writeFloat(layer.opacity)
+            if (version >= TEXT_VERSION) {
+                output.writeBoolean(layer.text != null)
+                layer.text?.let { text ->
+                    output.writeUTF(text.content)
+                    output.writeUTF(text.font.name)
+                    output.writeInt(text.size)
+                    output.writeInt(text.color)
+                    output.writeBoolean(text.bold)
+                    output.writeBoolean(text.italic)
+                    output.writeBoolean(text.underline)
+                    output.writeBoolean(text.strike)
+                    output.writeUTF(text.align.name)
+                    output.writeInt(text.wrapWidth)
+                }
+            }
             val image = layer.image?.let {
                 ByteArrayOutputStream().apply { check(it.compress(Bitmap.CompressFormat.PNG, 100, this)) }.toByteArray()
             }
             output.writeInt(image?.size ?: 0)
             image?.let(output::write)
             if (version >= 2) {
-                val edited = image != null && layer.placement != ImagePlacement()
+                val edited = (image != null || layer.text != null) && layer.placement != ImagePlacement()
                 output.writeBoolean(edited)
                 if (edited) writePlacement(output, layer.placement, version)
             }
@@ -340,7 +363,8 @@ internal class ProjectStore(private val context: Context) {
     companion object {
         private const val MAGIC = 0x4c534b31
         private const val FULL_SIZE_IMAGE_VERSION = 5
-        private const val FORMAT_VERSION = FULL_SIZE_IMAGE_VERSION
+        private const val TEXT_VERSION = 6
+        private const val FORMAT_VERSION = TEXT_VERSION
         private const val EXTENSION = ".lsk"
         private const val MAX_IMAGE_SIDE = 1800
         private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024

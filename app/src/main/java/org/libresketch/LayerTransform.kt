@@ -7,6 +7,7 @@ import android.graphics.RectF
 /** A temporary frame in drawing coordinates. The original layer stays untouched until Apply. */
 internal class LayerTransform(val drawing: Drawing, val layer: Layer) {
     val bounds = RectF().apply {
+        layer.text?.let { set(it.bounds(drawing, layer.placement)) }
         layer.image?.let { image ->
             val crop = layer.placement.crop?.takeUnless { it.inverted }
             set(crop?.bounds() ?: RectF(0f, 0f, 1f, 1f))
@@ -43,9 +44,9 @@ internal class LayerTransform(val drawing: Drawing, val layer: Layer) {
             return Point(xy[0], xy[1], point.pressure)
         }
         val image = layer.placement
-        val placement = if (layer.image == null) image else {
+        val placement = if (layer.image == null && layer.text == null) image else {
             val pivot = map(center(image))
-            // Reflecting an already rotated image reverses its original rotation.
+            // Reflecting rotated content reverses its original rotation.
             image.copy(
                 centerX = pivot.x / drawing.width,
                 centerY = pivot.y / drawing.height,

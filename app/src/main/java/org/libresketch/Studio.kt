@@ -449,7 +449,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
                 return@runIo
             }
             result.onSuccess { bitmap ->
-                val merged = destination.copy(image = bitmap, strokes = emptyList(), placement = ImagePlacement(),
+                val merged = destination.copy(image = bitmap, text = null, strokes = emptyList(), placement = ImagePlacement(),
                     opacity = 1f)
                 edit { it.copy(layers = it.layers.mapNotNull { layer ->
                     when (layer.id) {
@@ -468,7 +468,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearLayer(id: String = activeLayer) = changeLayer(id) {
-        if (it.locked) it else it.copy(strokes = emptyList(), image = null, placement = ImagePlacement())
+        if (it.locked) it else it.copy(strokes = emptyList(), image = null, text = null, placement = ImagePlacement())
     }
 
     fun undo() {
@@ -608,7 +608,7 @@ internal fun mergeDestination(layers: List<Layer>, id: String): Layer? {
     if (index < 1) return null
     val layer = layers[index]
     if (layer.locked || !layer.visible || layer.opacity <= 0f || layer.blend != LayerBlend.Normal ||
-        layer.image == null && layer.strokes.isEmpty()) return null
+        layer.image == null && layer.text == null && layer.strokes.isEmpty()) return null
     val below = layers.subList(0, index).lastOrNull { it.visible } ?: return null
     return below.takeIf { !it.locked && it.blend == LayerBlend.Normal }
 }
