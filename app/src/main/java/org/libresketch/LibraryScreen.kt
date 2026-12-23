@@ -2,6 +2,9 @@
 package org.libresketch
 
 import android.graphics.Bitmap
+import androidx.core.content.FileProvider
+import androidx.compose.ui.platform.LocalContext
+import java.io.File
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -56,7 +59,7 @@ internal fun LibraryScreen(
     val rename = studio.projects.firstOrNull { it.id == renameId }
     val previewIndex = studio.projects.indexOfFirst { it.id == previewId }
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        uri?.let(studio::preparePhoto)
+        uri?.let { studio.preparePhoto(it) }
     }
 
     if (previewIndex >= 0) {
@@ -73,23 +76,14 @@ internal fun LibraryScreen(
                 IconButton(onClick = onSettings) { Icon(painterResource(R.drawable.ic_settings), "Settings") }
             })
         },
+        floatingActionButton = {
+            LibraryCreateActions(studio, { newDrawing = true }, { photo.launch("image/*") })
+        },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { insets ->
         Column(Modifier.padding(insets).fillMaxSize()) {
-            BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
-                if (maxWidth < 500.dp) {
-                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Text("Your drawings", style = MaterialTheme.typography.headlineMedium)
-                        LibraryCreateActions(!studio.busy, { newDrawing = true }, { photo.launch("image/*") })
-                    }
-                } else {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Text("Your drawings", style = MaterialTheme.typography.headlineMedium)
-                        LibraryCreateActions(!studio.busy, { newDrawing = true }, { photo.launch("image/*") })
-                    }
-                }
-            }
+            Text("Your drawings", Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.titleLarge)
             when {
                 studio.busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
                 studio.projects.isEmpty() -> Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
@@ -99,14 +93,14 @@ internal fun LibraryScreen(
                             verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             Image(painterResource(R.drawable.ic_libresketch), null, Modifier.size(76.dp))
                             Text("No drawings yet", style = MaterialTheme.typography.titleLarge)
-                            Text("Create a drawing to get started. Your work is saved on this device.",
+                            Text("Tap + to draw or start from a photo. Your work is saved on this device.",
                                 style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                 }
                 else -> LazyVerticalGrid(
                     columns = GridCells.Adaptive(160.dp),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
@@ -136,10 +130,58 @@ internal fun LibraryScreen(
 }
 
 @Composable
-private fun LibraryCreateActions(enabled: Boolean, blank: () -> Unit, photo: () -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = blank, enabled = enabled) { Text("New drawing") }
-        OutlinedButton(onClick = photo, enabled = enabled) { Text("From photo") }
+private fun LibraryCreateActions(studio: Studio, blank: () -> Unit, photo: () -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val directory = File(context.cacheDir, "captures")
+    var pending by rememberSaveable { mutableStateOf<String?>(null) }
+    fun captureUri(file: File) = FileProvider.getUriForFile(context, "${context.packageName}.captures", file)
+    var captured by rememberSaveable { mutableStateOf(false) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        if (saved) captured = true else {
+            pending?.let { File(directory, it).delete() }
+            pending = null
+        }
+    }
+    // The library may still be loading if Android recreated the process during capture.
+    LaunchedEffect(captured, studio.busy) {
+        if (captured && !studio.busy) {
+            captured = false
+            val file = pending?.let { File(directory, it) } ?: return@LaunchedEffect
+            pending = null
+            studio.preparePhoto(captureUri(file)) { file.delete() }
+        }
+    }
+    fun capture() {
+        try {
+            directory.mkdirs()
+            val file = File.createTempFile("photo-", ".jpg", directory)
+            pending = file.name
+            camera.launch(captureUri(file))
+        } catch (error: Exception) {
+            pending?.let { File(directory, it).delete() }
+            pending = null
+            studio.message = "Couldn’t start the camera. Choose an existing photo instead."
+        }
+    }
+    if (studio.busy || captured || studio.photoDraft != null) return
+    Box {
+        FloatingActionButton(onClick = { expanded = !expanded }, shape = androidx.compose.foundation.shape.CircleShape,
+            containerColor = MaterialTheme.colorScheme.primary) {
+            Icon(painterResource(if (expanded) R.drawable.ic_close else R.drawable.ic_add),
+                if (expanded) "Close create menu" else "Create drawing")
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            DropdownMenuItem(text = { Text("Take photo") },
+                leadingIcon = { Icon(painterResource(R.drawable.ic_camera), null) },
+                onClick = { expanded = false; capture() })
+            DropdownMenuItem(text = { Text("From photo") },
+                leadingIcon = { Icon(painterResource(R.drawable.ic_image), null) },
+                onClick = { expanded = false; photo() })
+            DropdownMenuItem(text = { Text("New drawing") },
+                leadingIcon = { Icon(painterResource(R.drawable.ic_pen), null) },
+                onClick = { expanded = false; blank() })
+        }
     }
 }
 

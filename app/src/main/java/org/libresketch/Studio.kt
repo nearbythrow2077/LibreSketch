@@ -138,10 +138,15 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         save(drawing)
     }
 
-    fun preparePhoto(uri: Uri) {
-        if (busy || document != null) return
+    fun preparePhoto(uri: Uri, cleanup: () -> Unit = {}) {
+        if (busy || document != null) {
+            cleanup()
+            return
+        }
         busy = true
-        runIo({ store.importImage(uri) }) { result ->
+        runIo({
+            try { store.importImage(uri) } finally { cleanup() }
+        }) { result ->
             busy = false
             result.onSuccess { image ->
                 photoDraft = Drawing(title = nextTitle(), width = image.width, height = image.height,
