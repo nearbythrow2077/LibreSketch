@@ -52,6 +52,7 @@ internal data class Layer(
     val placement: ImagePlacement = ImagePlacement(),
     val locked: Boolean = false,
     val blend: LayerBlend = LayerBlend.Normal,
+    val text: TextLabel? = null,
 )
 
 internal data class Drawing(
@@ -122,6 +123,7 @@ internal class DrawingRenderer(interactive: Boolean = false) {
                 images.draw(this, bitmap, imageBounds, layer.placement.crop)
             }
         }
+        layer.text?.draw(canvas, drawing, layer.placement)
         layer.strokes.forEach { stroke(canvas, it) }
     }
 
@@ -207,7 +209,7 @@ private class HardwareLayers {
         val cached = layers[layer.id]
         val node = cached?.node ?: RenderNode("LibreSketch layer")
         if (cached == null || cached.layer.strokes !== layer.strokes || cached.layer.image !== layer.image ||
-            cached.layer.placement != layer.placement || cached.width != drawing.width || cached.height != drawing.height ||
+            cached.layer.text != layer.text || cached.layer.placement != layer.placement || cached.width != drawing.width || cached.height != drawing.height ||
             !node.hasDisplayList()) {
             node.setClipToBounds(false)
             node.setPosition(0, 0, drawing.width, drawing.height)

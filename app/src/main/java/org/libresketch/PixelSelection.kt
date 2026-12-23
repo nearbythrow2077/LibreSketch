@@ -20,7 +20,7 @@ internal enum class SelectionTool(val label: String) {
 internal enum class SelectionCombine { Replace, Add, Subtract }
 internal enum class SelectionAction { Duplicate, Move, Clear }
 
-internal val Layer.hasSelectablePixels: Boolean get() = visible && opacity > 0f && (image != null || strokes.isNotEmpty())
+internal val Layer.hasSelectablePixels: Boolean get() = visible && opacity > 0f && (image != null || text != null || strokes.isNotEmpty())
 
 internal data class SelectionDraft(val original: Drawing, val drawing: Drawing, val layerId: String)
 
@@ -143,7 +143,7 @@ internal fun editSelectedPixels(drawing: Drawing, layer: Layer, selection: Regio
             clipPath(boundary)
             drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         }
-        layer.copy(image = bitmap, placement = ImagePlacement(), strokes = emptyList())
+        layer.copy(image = bitmap, text = null, placement = ImagePlacement(), strokes = emptyList())
     }
     return SelectedPixelEdit(drawing.copy(layers = buildList {
         for (entry in drawing.layers) {

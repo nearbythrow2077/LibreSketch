@@ -132,7 +132,7 @@ internal fun LayerStack(
 
 @Composable
 private fun LayerThumbnail(studio: Studio, drawing: Drawing, layer: Layer) {
-    val thumbnail by produceState<Bitmap?>(null, layer.strokes, layer.image, layer.placement) {
+    val thumbnail by produceState<Bitmap?>(null, layer.strokes, layer.image, layer.placement, layer.text) {
         value = suspendCoroutine { continuation ->
             studio.previewLayer(drawing, layer) { continuation.resume(it) }
         }
