@@ -301,6 +301,11 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         changeLayer(id) { if (it.locked) it else it.copy(opacity = value) }
     }
 
+    fun applyLayerTransform(frame: LayerTransform, updated: Layer) {
+        if (document !== frame.drawing || activeLayer != updated.id || frame.layer.locked) return
+        changeLayer(updated.id) { updated }
+    }
+
     fun applyImageEdits(edits: ImageEdits) {
         val drawing = document ?: return
         val layers = drawing.layers.associateBy { it.id }

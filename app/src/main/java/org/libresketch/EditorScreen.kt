@@ -57,6 +57,9 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 import androidx.compose.ui.viewinterop.AndroidView
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @Composable
@@ -67,6 +70,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
     var colorPicker by rememberSaveable { mutableStateOf(false) }
     var rename by rememberSaveable { mutableStateOf(false) }
     var clear by rememberSaveable { mutableStateOf(false) }
+    var transformId by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
     var imageEditorId by rememberSaveable { mutableStateOf<String?>(null) }
     var imageEditorMode by rememberSaveable { mutableStateOf(ImageEditMode.Crop) }
     var gestureSettings by rememberSaveable { mutableStateOf(false) }
@@ -203,6 +207,21 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                     brushPanel = !brushPanel || colors != colorTab
                     colorTab = colors
                 }
+                EditorCommandIcon(R.drawable.ic_transform, "Transform active layer", {
+                    closeLayers()
+                    brushPanel = false
+                    when {
+                        active == null -> Unit
+                        active.locked -> studio.message = "Unlock the layer to transform it."
+                        !active.visible || active.opacity == 0f -> studio.message = "Show the layer before transforming it."
+                        active.strokes.isNotEmpty() -> transformId = active.id
+                        active.image != null -> {
+                            imageEditorMode = ImageEditMode.Transform
+                            imageEditorId = active.id
+                        }
+                        else -> studio.message = "Draw or import an image on this layer first."
+                    }
+                })
                 EditorCommandIcon(R.drawable.ic_select_region, "Select area", openSelection)
                 EditorCommandIcon(R.drawable.ic_image, "Import image", addPhoto, drawing.layers.size < MAX_LAYERS)
             }
@@ -285,6 +304,29 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
         ImageLayerEditor(draft.drawing, draft.drawing.layers.first { it.id == draft.layerId },
             dismiss = studio::cancelSelectionPlacement, initialMode = ImageEditMode.Transform, placingSelection = true) {
             if (studio.applySelectionPlacement(it)) closeSelection()
+        }
+    }
+    drawing.layers.firstOrNull { it.id == transformId }?.let { target ->
+        val frame = remember(drawing, target) { LayerTransform(drawing, target) }
+        if (frame.bounds.isEmpty) {
+            LaunchedEffect(target.id) {
+                transformId = null
+                studio.message = "This layer has no artwork to transform."
+            }
+        } else {
+            val scope = rememberCoroutineScope()
+            var applying by remember { mutableStateOf(false) }
+            ImageLayerEditor(drawing, target, dismiss = { transformId = null },
+                initialMode = ImageEditMode.Transform, applying = applying, frame = frame) { edits ->
+                val placement = edits.placements.getValue(target.id)
+                applying = true
+                scope.launch {
+                    val updated = withContext(Dispatchers.Default) { frame.apply(placement) }
+                    if (updated != null) studio.applyLayerTransform(frame, updated)
+                    else studio.message = "Image transform exceeds the supported size or position."
+                    transformId = null
+                }
+            }
         }
     }
     drawing.layers.firstOrNull { it.id == imageEditorId && it.image != null && !it.locked }?.let { image ->
