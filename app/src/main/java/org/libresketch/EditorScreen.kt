@@ -81,6 +81,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
     var selectionPanelSize by remember { mutableStateOf(IntSize.Zero) }
     val movingSelection = moveOutline && studio.pixelSelection != null
     var hiddenRails by remember { mutableIntStateOf(0) }
+    var showReset by remember(drawing.id) { mutableStateOf(false) }
     var paper by remember { mutableStateOf<PaperView?>(null) }
     val window = LocalWindowInfo.current.containerSize
     val sideRails = with(LocalDensity.current) { window.width > 360.dp.roundToPx() } && window.width > window.height
@@ -168,6 +169,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                         studio.selectColor(color)
                         samplingColor = false
                     }
+                    it.onViewportChanged = { changed -> showReset = changed }
                     it.onRailsHidden = { hidden -> hiddenRails = hidden }
                     it.onSelectArea = { region, moved ->
                         studio.selectPixels(region, if (moved) SelectionCombine.Replace else selectionCombine)
@@ -243,6 +245,15 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                 }
             }
 
+            if (showReset && !samplingColor && !selecting && !layers && !brushPanel && hiddenRails == 0) {
+                val top = if (sideRails || focus) 8.dp else 64.dp
+                val end = if (sideRails && !focus) 68.dp else 8.dp
+                EditorToolHint("Fit canvas", Modifier.align(Alignment.TopEnd).padding(top = top, end = end)) {
+                    FilledTonalIconButton(onClick = { paper?.resetViewport() }) {
+                        Icon(painterResource(R.drawable.ic_fit_canvas), "Fit canvas and reset rotation")
+                    }
+                }
+            }
             if (focus && !samplingColor) EditorToolHint("Show tools", Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
                 FilledTonalIconButton(onClick = { focus = false }) {
                     Icon(painterResource(R.drawable.ic_exit_focus), "Show tools")
