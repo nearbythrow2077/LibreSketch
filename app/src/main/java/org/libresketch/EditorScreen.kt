@@ -127,14 +127,6 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
         selecting = true
     }
 
-    LaunchedEffect(studio.imageToPlace) {
-        studio.imageToPlace?.let {
-            imageEditorMode = ImageEditMode.Transform
-            imageEditorId = it
-            studio.placeImportedImage()
-        }
-    }
-
     BackHandler(review || focus || samplingColor || layers || brushPanel || selecting) {
         when {
             review -> review = false
@@ -169,6 +161,7 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
                     it.reserveRailSpace = !focus && !selecting
                     it.samplingColor = samplingColor
                     it.onStroke = studio::stroke
+                    it.onStrokeLimit = { studio.message = "Stroke limit reached. Lift and continue drawing." }
                     it.onUndo = studio::undo
                     it.onRedo = studio::redo
                     it.onColorSampled = { color ->
@@ -331,6 +324,12 @@ internal fun EditorScreen(studio: Studio, drawing: Drawing, snackbar: SnackbarHo
             dismiss = { editingText = false }) {
             studio.applyText(it)
             editingText = false
+        }
+    }
+    studio.importDraft?.let { draft ->
+        ImageLayerEditor(draft.drawing, draft.drawing.layers.first { it.id == draft.layerId },
+            dismiss = studio::cancelImport, initialMode = ImageEditMode.Transform) {
+            studio.applyImageEdits(it, draft)
         }
     }
     studio.selectionDraft?.let { draft ->

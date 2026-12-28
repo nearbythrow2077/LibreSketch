@@ -22,7 +22,7 @@ internal enum class SelectionAction { Duplicate, Move, Clear }
 
 internal val Layer.hasSelectablePixels: Boolean get() = visible && opacity > 0f && (image != null || text != null || strokes.isNotEmpty())
 
-internal data class SelectionDraft(val original: Drawing, val drawing: Drawing, val layerId: String)
+internal data class PlacementDraft(val original: Drawing, val drawing: Drawing, val layerId: String)
 
 internal fun combinedSelection(previous: Region?, incoming: Region, mode: SelectionCombine): Region? {
     val result = when (mode) {

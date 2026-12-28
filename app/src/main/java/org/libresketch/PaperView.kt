@@ -62,6 +62,8 @@ internal class PaperView(context: Context) : View(context) {
             contentDescription = if (value) "Canvas color sampler" else "Drawing canvas"
             invalidate()
         }
+    var onStrokeLimit: () -> Unit = {}
+    private var limitReported = false
     var onStroke: (Stroke) -> Unit = {}
     var onUndo: () -> Unit = {}
     var onRedo: () -> Unit = {}
@@ -167,6 +169,7 @@ internal class PaperView(context: Context) : View(context) {
             }
             if (tool == null && !samplingColor && onPaper &&
                 doc.layers.any { it.id == activeLayer && it.visible && !it.locked }) {
+                limitReported = false
                 preview = Stroke(brush, points)
                 addPoint(event.x, event.y, event.pressure, event.getToolType(0))
             }
@@ -256,7 +259,12 @@ internal class PaperView(context: Context) : View(context) {
         mapPoint(x, y)
         val point = Point(coordinates[0], coordinates[1],
             if (tool == MotionEvent.TOOL_TYPE_STYLUS) pressure.coerceIn(0.15f, 1f) else 1f)
-        if (points.lastOrNull() != point && points.size < 100_000) points.add(point)
+        if (points.lastOrNull() == point) return
+        if (points.size < ProjectStore.MAX_STROKE_POINTS) points.add(point)
+        else if (!limitReported) {
+            limitReported = true
+            onStrokeLimit()
+        }
     }
 
     private fun mapPoint(x: Float, y: Float) {

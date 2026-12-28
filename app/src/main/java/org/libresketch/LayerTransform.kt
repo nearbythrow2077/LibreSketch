@@ -4,6 +4,8 @@ package org.libresketch
 import android.graphics.Matrix
 import android.graphics.RectF
 
+internal val STROKE_WIDTHS = 0.05f..4000f
+
 /** A temporary frame in drawing coordinates. The original layer stays untouched until Apply. */
 internal class LayerTransform(val drawing: Drawing, val layer: Layer) {
     val bounds = RectF().apply {
@@ -22,6 +24,12 @@ internal class LayerTransform(val drawing: Drawing, val layer: Layer) {
         }
     }
 
+    // Constrain the whole transform before preview, never clamp individual brush widths on Apply.
+    val scales = layer.strokes.fold(0.05f..20f) { range, stroke ->
+        maxOf(range.start, STROKE_WIDTHS.start / stroke.brush.width)..
+            minOf(range.endInclusive, STROKE_WIDTHS.endInclusive / stroke.brush.width)
+    }
+
     val initial = ImagePlacement(bounds.centerX() / drawing.width, bounds.centerY() / drawing.height)
 
     fun center(value: ImagePlacement) = Point(value.centerX * drawing.width, value.centerY * drawing.height)
@@ -34,6 +42,7 @@ internal class LayerTransform(val drawing: Drawing, val layer: Layer) {
     }
 
     fun apply(value: ImagePlacement): Layer? {
+        if (value.scale !in scales) return null
         if (value == initial) return layer
         val matrix = matrix(value)
         val xy = FloatArray(2)
@@ -56,7 +65,7 @@ internal class LayerTransform(val drawing: Drawing, val layer: Layer) {
             ).takeIf { it.centerX in -4f..5f && it.centerY in -4f..5f && it.scale in 0.05f..20f } ?: return null
         }
         return layer.copy(placement = placement, strokes = layer.strokes.map { stroke ->
-            val width = (stroke.brush.width * value.scale).coerceIn(1f, 200f)
+            val width = (stroke.brush.width * value.scale).coerceIn(STROKE_WIDTHS)
             Stroke(stroke.brush.copy(width = width), stroke.points.map(::map))
         })
     }

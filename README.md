@@ -10,7 +10,7 @@ LibreSketch is an offline drawing studio for Android. Its Material 3 interface u
 - Tap **T** to add multiline text. Choose a font, size (4–512 px), color and alignment. Combine bold, italic, underline and strikethrough. Tap **Place**, then drag, pinch, rotate or flip the text and tap **Apply**.
 - To change the words or formatting, select the text layer and tap **T → Edit text** or use **Edit text** in the layer menu. **T → Add text** creates another layer. Text stays editable after reopening the drawing. Merging layers or moving or clearing selected pixels turns affected text into pixels. Older LibreSketch versions cannot open drawings containing editable text.
 - Tap the four-arrow icon in the tool rail to transform the active layer. Drag to move, pinch to scale and rotate, or use the corner handles. **Apply** records a single undoable edit. Strokes stay editable.
-- Use the image icon to import a layer and start placing it. Drag, pinch, twist, use a corner handle, or rotate in 90° steps. Tap an image to switch layers in Transform, or use its name to open the layer picker. Transform also lets you change the selected layer’s position in the stack.
+- Use the image icon to place a new layer. Tap **Apply** to add it or **Cancel** to discard it. Drag, pinch, twist, use a corner handle, or rotate in 90° steps. Tap an image to switch layers in Transform, or use its name to open the layer picker. Transform also lets you change the selected layer’s position in the stack.
 - Reopen a crop to adjust its edges or move its freeform outline. Image crops keep the source bitmap for later edits and support inversion and feathering. The gallery’s photo crop can also rotate in 90° steps.
 - Merge Down combines a visible Normal-blend layer and the next visible unlocked Normal-blend layer underneath it. Merge uses the canvas resolution and can be undone during the editing session.
 - Use **Select area** to trace a lasso, drag a rectangle or ellipse, or use Magic to select a connected color. Add or subtract from the selection, or move its outline. **Move to layer** and **Duplicate** open placement, and Apply records one undoable edit. Moving or clearing pixels rasterizes the source layer. Undo restores its editable strokes.
@@ -19,13 +19,27 @@ LibreSketch is an offline drawing studio for Android. Its Material 3 interface u
 
 The app has no account requirement or internet permission. This initial version focuses on drawing and local files. It does not open Sony Sketch project containers or implement cloud sync and community features.
 
+## Back up and recover drawings
+
+For a single project, open its three-dot menu in the gallery and choose **Export project (.lsk)**. Use **Files → Import project (.lsk)** to add a copy. PNG exports flatten layers. An editable project includes the original images behind crops and any hidden layers.
+
+For the whole library, choose **Files → Back up library (.zip)**. Save the ZIP outside the app. To restore it, choose **Files → Restore as copies (.zip)**. Existing projects stay intact, and repeating a restore adds more copies. Check the restored and skipped counts before deleting a backup. A restore interrupted midway can leave completed copies in the gallery.
+
+Backups contain current project files only. They exclude preferences, undo history and recovery snapshots. Files are unencrypted. Transfers support up to 4,096 entries, 512 MiB per project and 8 GiB of project data per archive. Large imports can also exceed the device’s image memory budget.
+
+Before the first save over an existing drawing in each editing session, LibreSketch keeps one previous version. Renaming in the gallery also replaces the snapshot. Open the drawing’s menu and choose **Recover previous version as copy** when available. If the file is unreadable, choose **Save original file** to keep its bytes. Deleting the drawing removes its snapshot.
+
+LibreSketch 0.7.0 opens file versions 1 through 7. Earlier versions cannot read projects with transformed brush widths below 1 px or above 200 px. Use 0.7.0 or later on the receiving device.
+
 ## Build
 
 Use Android Studio with its bundled JDK 25, Android SDK Platform 37.0 and Build Tools 37.0.0. Open this repository as a project, or set `JAVA_HOME` to the Android Studio JDK and run:
 
 ```sh
-./gradlew :app:assembleDebug :app:lintDebug
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 ```
+
+The JVM tests use Robolectric with Android 9 and Android 15 and native graphics. The first run downloads the test runtime. For cache and rendering measurements, run `./gradlew :app:testDebugUnitTest --tests org.libresketch.PerformanceTest --rerun-tasks --info`. Compare the medians on the same machine.
 
 The debug APK is in `app/build/outputs/apk/debug/app-debug.apk`. LibreSketch requires Android 9 (API 28) or later.
 

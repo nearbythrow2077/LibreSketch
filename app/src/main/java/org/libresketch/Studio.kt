@@ -22,11 +22,13 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     private val store = ProjectStore(app)
     private val preferences = app.getSharedPreferences("studio", 0)
     private val main = Handler(Looper.getMainLooper())
-    private val undo = ArrayDeque<Drawing>()
-    private val redo = ArrayDeque<Drawing>()
-    private var pendingSave: Drawing? = null
-    private var returnToGallery = false
-    private var selectionRequest = 0
+    private val history = EditHistory()
+    private val selection = SelectionState()
+    private val autosave = Autosave(
+        write = { drawing, snapshot, complete -> runIo({ store.save(drawing, snapshot) }, complete = complete) },
+        onFailure = { message = "Couldn’t save this drawing." },
+        onClose = ::close,
+    )
 
     var projects by mutableStateOf(emptyList<ProjectSummary>())
         private set
@@ -45,7 +47,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         private set
     var opacityPreview by mutableStateOf<Pair<String, Float>?>(null)
         private set
-    var imageToPlace by mutableStateOf<String?>(null)
+    var importDraft by mutableStateOf<PlacementDraft?>(null)
         private set
     var exportFolder by mutableStateOf(preferences.getString("export_folder", null)?.let(Uri::parse))
         private set
@@ -62,21 +64,16 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     var message by mutableStateOf<String?>(null)
     var busy by mutableStateOf(true)
         private set
-    var saving by mutableStateOf(false)
-        private set
-    var saveFailed by mutableStateOf(false)
-        private set
+    val saving get() = autosave.saving
+    val saveFailed get() = autosave.failed
     var mergingLayers by mutableStateOf(false)
         private set
-    var pixelSelection by mutableStateOf<Region?>(null)
-        private set
-    var selectionBusy by mutableStateOf(false)
-        private set
-    var selectionDraft by mutableStateOf<SelectionDraft?>(null)
-        private set
+    val pixelSelection get() = selection.region
+    val selectionBusy get() = selection.busy
+    val selectionDraft get() = selection.draft
 
-    val canUndo: Boolean get() = undo.isNotEmpty()
-    val canRedo: Boolean get() = redo.isNotEmpty()
+    val canUndo: Boolean get() = history.canUndo
+    val canRedo: Boolean get() = history.canRedo
 
     init {
         refresh()
@@ -135,7 +132,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         require(validCanvasSize(width, height))
         val drawing = Drawing(title = nextTitle(), width = width, height = height, paper = paper)
         show(drawing)
-        save(drawing)
+        autosave.save(drawing)
     }
 
     fun preparePhoto(uri: Uri, cleanup: () -> Unit = {}) {
@@ -180,7 +177,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
             result.onSuccess {
                 photoDraft = null
                 show(it)
-                save(it)
+                autosave.save(it)
             }.onFailure { message = "Couldn’t crop this photo." }
         }
     }
@@ -190,21 +187,60 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         busy = true
         runIo({ store.load(id) }) { result ->
             busy = false
-            result.onSuccess(::show).onFailure { message = "Couldn’t open this drawing." }
+            result.onSuccess(::show).onFailure {
+                projects = projects.map { if (it.id == id) it.copy(damaged = true) else it }
+                message = "Couldn’t open this drawing. Check its menu for recovery or export."
+            }
         }
     }
 
     fun back() {
-        if (saving || saveFailed) {
-            returnToGallery = true
-            if (saveFailed) retrySave()
-        } else {
-            close()
-        }
+        document?.let(autosave::leave)
     }
 
     fun retrySave() {
-        document?.let(::save)
+        document?.let(autosave::save)
+    }
+
+    private fun transfer(failure: String, operation: () -> String) {
+        if (busy || document != null) return
+        busy = true
+        runIo(operation) { result ->
+            message = result.getOrElse { failure }
+            refresh() // A restore can succeed for some entries before the provider disconnects.
+        }
+    }
+
+    fun writeProject(uri: Uri, id: String?) {
+        val ids = projects.map { it.id }
+        transfer("Couldn’t finish writing the file. Discard the incomplete copy.") {
+            val resolver = getApplication<Application>().contentResolver
+            checkNotNull(resolver.openOutputStream(uri, "wt")).use { output ->
+                if (id == null) store.transfer.backup(ids, output) else store.transfer.export(id, output)
+            }
+            if (id == null) "Backed up ${ids.size} drawings." else "Project exported."
+        }
+    }
+
+    fun readProjects(uri: Uri, backup: Boolean) {
+        transfer(if (backup) "Restore interrupted. Check the library for restored copies."
+            else "Couldn’t import this project. Check its format and size.") {
+            val resolver = getApplication<Application>().contentResolver
+            checkNotNull(resolver.openInputStream(uri)).use { input ->
+                if (backup) {
+                    val result = store.transfer.restore(input)
+                    "Restored ${result.restored} drawings. Skipped ${result.skipped}."
+                } else {
+                    store.transfer.importProject(input)
+                    "Imported a new copy."
+                }
+            }
+        }
+    }
+
+    fun recover(id: String) = transfer("Couldn’t recover the previous version.") {
+        store.recover(id)
+        "Recovered the previous version as a new drawing."
     }
 
     fun delete(project: ProjectSummary) {
@@ -217,20 +253,20 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     }
 
     fun thumbnail(id: String, complete: (Bitmap?) -> Unit) {
-        runIo({ store.thumbnail(id) }) { complete(it.getOrNull()) }
+        runIo({ store.thumbnail(id) }, preview = true) { complete(it.getOrNull()) }
     }
 
     fun preview(id: String, complete: (Bitmap?) -> Unit) {
-        runIo({ store.preview(id) }) { complete(it.getOrNull()) }
+        runIo({ store.preview(id) }, preview = true) { complete(it.getOrNull()) }
     }
 
     fun previewDrawing(drawing: Drawing, complete: (Bitmap?) -> Unit) {
-        runIo({ DrawingRenderer().bitmap(drawing, 1600) }) { complete(it.getOrNull()) }
+        runIo({ DrawingRenderer().bitmap(drawing, 1600) }, preview = true) { complete(it.getOrNull()) }
     }
 
     fun previewLayer(drawing: Drawing, layer: Layer, complete: (Bitmap?) -> Unit) {
         val content = layer.copy(visible = true, opacity = 1f, blend = LayerBlend.Normal)
-        runIo({ DrawingRenderer().bitmap(drawing.copy(paper = Color.TRANSPARENT, layers = listOf(content)), 88) }) {
+        runIo({ DrawingRenderer().bitmap(drawing.copy(paper = Color.TRANSPARENT, layers = listOf(content)), 88) }, preview = true) {
             complete(it.getOrNull())
         }
     }
@@ -257,7 +293,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         busy = true
         runIo({
             val drawing = store.load(project.id)
-            store.save(drawing.copy(title = name, modified = System.currentTimeMillis()))
+            store.save(drawing.copy(title = name, modified = System.currentTimeMillis()), snapshot = true)
             store.list()
         }) { result ->
             busy = false
@@ -269,7 +305,8 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         val drawing = document ?: return
         val layer = drawing.layers.firstOrNull { it.id == activeLayer && it.visible && !it.locked } ?: return
         val pointCount = drawing.layers.sumOf { entry -> entry.strokes.sumOf { it.points.size } }
-        if (layer.strokes.size >= ProjectStore.MAX_LAYER_STROKES ||
+        if (stroke.points.size !in 1..ProjectStore.MAX_STROKE_POINTS ||
+            layer.strokes.size >= ProjectStore.MAX_LAYER_STROKES ||
             pointCount + stroke.points.size > ProjectStore.MAX_PROJECT_POINTS) {
             message = "This drawing has reached its stroke limit."
             return
@@ -306,8 +343,15 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         changeLayer(updated.id) { updated }
     }
 
-    fun applyImageEdits(edits: ImageEdits) {
-        val drawing = document ?: return
+    fun applyImageEdits(edits: ImageEdits, draft: PlacementDraft? = null) {
+        if (draft != null) {
+            importDraft = null
+            if (draft.original !== document) {
+                message = "The drawing changed. Import the image again."
+                return
+            }
+        }
+        val drawing = draft?.drawing ?: document ?: return
         val layers = drawing.layers.associateBy { it.id }
         val order = edits.order.takeIf { it.size == layers.size && it.toSet() == layers.keys }
             ?: drawing.layers.map { it.id }
@@ -322,35 +366,23 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         if (edits.activeLayer in layers) selectLayer(edits.activeLayer)
     }
 
-    fun selectPixels(region: Region, mode: SelectionCombine) {
-        selectionRequest++
-        pixelSelection = combinedSelection(pixelSelection, region, mode)
-    }
+    fun selectPixels(region: Region, mode: SelectionCombine) = selection.combine(region, mode)
 
     fun selectMatchingPixels(point: Point, tolerance: Int, mode: SelectionCombine) {
         val drawing = document ?: return
         if (selectionBusy) return
-        val request = ++selectionRequest
-        selectionBusy = true
+        val request = selection.start()
         runIo({ magicSelection(drawing, point.x.toInt(), point.y.toInt(), tolerance) }) { result ->
-            selectionBusy = false
-            if (request != selectionRequest || document !== drawing) return@runIo
+            if (!selection.finish(request) || document !== drawing) return@runIo
             result.onSuccess { selectPixels(it, mode) }.onFailure { message = "Couldn’t select matching pixels." }
         }
     }
 
     fun invertSelection() {
-        val drawing = document ?: return
-        val selected = pixelSelection ?: return
-        val complement = Region(0, 0, drawing.width, drawing.height).apply { op(selected, Region.Op.DIFFERENCE) }
-        selectPixels(complement, SelectionCombine.Replace)
+        document?.let(selection::invert)
     }
 
-    fun clearSelection() {
-        selectionRequest++
-        pixelSelection = null
-        selectionDraft = null
-    }
+    fun clearSelection() = selection.clear()
 
     fun prepareSelectionEdit(action: SelectionAction) {
         val drawing = document ?: return
@@ -358,11 +390,9 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         val layer = drawing.layers.firstOrNull { it.id == activeLayer && it.hasSelectablePixels } ?: return
         if (selectionBusy || (action != SelectionAction.Clear && drawing.layers.size >= MAX_LAYERS) ||
             (action != SelectionAction.Duplicate && layer.locked)) return
-        val request = ++selectionRequest
-        selectionBusy = true
+        val request = selection.start()
         runIo({ editSelectedPixels(drawing, layer, selected, action) }) { result ->
-            selectionBusy = false
-            if (request != selectionRequest || document !== drawing || activeLayer != layer.id) return@runIo
+            if (!selection.finish(request) || document !== drawing || activeLayer != layer.id) return@runIo
             result.onSuccess { edited ->
                 when {
                     edited == null -> message = "The selection contains no pixels on the active layer."
@@ -370,20 +400,20 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
                         edit { edited.drawing }
                         clearSelection()
                     }
-                    else -> selectionDraft = SelectionDraft(drawing, edited.drawing, edited.newLayerId)
+                    else -> selection.draft = PlacementDraft(drawing, edited.drawing, edited.newLayerId)
                 }
             }.onFailure { message = "Couldn’t edit the selected pixels." }
         }
     }
 
     fun cancelSelectionPlacement() {
-        selectionDraft = null
+        selection.draft = null
     }
 
     fun applySelectionPlacement(edits: ImageEdits): Boolean {
         val draft = selectionDraft ?: return false
         if (document !== draft.original) {
-            selectionDraft = null
+            selection.draft = null
             message = "The drawing changed. Try placing the selection again."
             return false
         }
@@ -397,15 +427,14 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         return true
     }
 
-    fun addLayer(image: Bitmap? = null, placement: ImagePlacement = ImagePlacement()): String? {
+    fun addLayer(): String? {
         val drawing = document ?: return null
         if (drawing.layers.size >= MAX_LAYERS) {
             message = "A drawing can have up to $MAX_LAYERS layers."
             return null
         }
         val index = (1..MAX_LAYERS).first { n -> drawing.layers.none { it.name == "Layer $n" } }
-        val layer = Layer(name = if (image == null) "Layer $index" else "Imported image",
-            image = image, placement = placement)
+        val layer = Layer(name = "Layer $index")
         edit { it.insertAbove(activeLayer, layer) }
         selectLayer(layer.id)
         return layer.id
@@ -486,31 +515,39 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
     fun undo() {
         opacityPreview = null
         val current = document ?: return
-        val previous = undo.removeLastOrNull() ?: return
-        redo.addLast(current)
-        publish(previous)
+        history.undo(current)?.let(::publish)
     }
 
     fun redo() {
         opacityPreview = null
         val current = document ?: return
-        val next = redo.removeLastOrNull() ?: return
-        undo.addLast(current)
-        publish(next)
+        history.redo(current)?.let(::publish)
     }
 
     fun importImage(uri: Uri, center: Point) {
-        val id = document?.id ?: return
+        val original = document ?: return
         runIo({ store.importImage(uri) }) { result ->
-            if (document?.id != id) return@runIo
-            result.onSuccess { image ->
-                imageToPlace = addLayer(image, ImagePlacement(centerX = center.x, centerY = center.y, scale = 0.85f))
-            }.onFailure { message = "Couldn’t read this image." }
+            if (document !== original) {
+                if (document?.id == original.id) message = "The drawing changed. Import the image again."
+                return@runIo
+            }
+            result.onSuccess { stageImage(it, center) }.onFailure { message = "Couldn’t read this image." }
         }
     }
 
-    fun placeImportedImage() {
-        imageToPlace = null
+    fun stageImage(image: Bitmap, center: Point) {
+        val drawing = document ?: return
+        if (drawing.layers.size >= MAX_LAYERS) {
+            message = "A drawing can have up to $MAX_LAYERS layers."
+            return
+        }
+        val layer = Layer(name = "Imported image", image = image,
+            placement = ImagePlacement(centerX = center.x, centerY = center.y, scale = 0.85f))
+        importDraft = PlacementDraft(drawing, drawing.insertAbove(activeLayer, layer), layer.id)
+    }
+
+    fun cancelImport() {
+        importDraft = null
     }
 
     fun exportPng(id: String) {
@@ -534,9 +571,7 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         val current = document ?: return
         val updated = change(current)
         if (updated == current) return
-        if (undo.size == 48) undo.removeFirst()
-        undo.addLast(current)
-        redo.clear()
+        history.record(current, updated)
         publish(updated)
     }
 
@@ -547,50 +582,26 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         if (drawing.layers.none { it.id == activeLayer }) activeLayer = drawing.layers.last().id
         val updated = drawing.copy(modified = System.currentTimeMillis())
         document = updated
-        save(updated)
-    }
-
-    private fun save(drawing: Drawing) {
-        if (saving) {
-            pendingSave = drawing
-            return
-        }
-        saving = true
-        saveFailed = false
-        runIo({ store.save(drawing) }) { result ->
-            saving = false
-            val latest = pendingSave
-            pendingSave = null
-            if (latest != null) {
-                save(latest)
-                return@runIo
-            }
-            saveFailed = result.isFailure
-            if (saveFailed) {
-                returnToGallery = false
-                message = "Couldn’t save this drawing."
-            } else if (returnToGallery) close()
-        }
+        autosave.save(updated)
     }
 
     private fun show(drawing: Drawing) {
-        undo.clear()
-        redo.clear()
+        history.clear()
+        autosave.begin()
         clearSelection()
         opacityPreview = null
-        imageToPlace = null
-        returnToGallery = false
-        saveFailed = false
+        importDraft = null
         document = drawing
         activeLayer = drawing.layers.last().id
         brush = Brush(color = if (Color.luminance(drawing.paper) < 0.15f) Color.WHITE else Brush().color)
     }
 
     private fun close() {
-        returnToGallery = false
         clearSelection()
         opacityPreview = null
-        imageToPlace = null
+        importDraft = null
+        history.clear()
+        StudioQueue.execute { store.releaseImages() }
         document = null
         refresh()
     }
@@ -603,8 +614,8 @@ internal class Studio(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun <T> runIo(work: () -> T, complete: (Result<T>) -> Unit) {
-        ProjectStore.executor.execute {
+    private fun <T> runIo(work: () -> T, preview: Boolean = false, complete: (Result<T>) -> Unit) {
+        StudioQueue.execute(preview) {
             val result = runCatching(work)
             main.post { complete(result) }
         }

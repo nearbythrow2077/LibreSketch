@@ -292,7 +292,7 @@ internal class ImageEditView(context: Context) : View(context) {
     }
 
     private fun changeTransform(drawing: Drawing, from: Point, to: Point, factor: Float, radians: Float) {
-        val nextScale = (placement.scale * factor).coerceIn(0.05f, 20f)
+        val nextScale = (placement.scale * factor).coerceIn(frame?.scales ?: 0.05f..20f)
         rotation += Math.toDegrees(radians.toDouble()).toFloat()
         val rightAngle = (rotation / 90f).roundToInt() * 90f
         val angle = when {

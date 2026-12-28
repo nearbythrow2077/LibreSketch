@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.AtomicFile
+import android.util.LruCache
 import androidx.annotation.RequiresApi
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -20,18 +21,38 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FilterOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.util.UUID
-import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
 internal data class ProjectSummary(
     val id: String, val title: String, val modified: Long, val width: Int, val height: Int,
+    val damaged: Boolean = false, val recoverable: Boolean = false,
 )
 
 internal class ProjectStore(private val context: Context) {
     private val projects = File(context.filesDir, "drawings").apply { mkdirs() }
+
+    private val thumbnails = object : LruCache<String, Bitmap>(8 shl 20) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
+    private data class Encoded(val source: WeakReference<Bitmap>, val generation: Int, val bytes: ByteArray)
+    private val encoded = object : LruCache<String, Encoded>(24 shl 20) {
+        override fun sizeOf(key: String, value: Encoded) = value.bytes.size
+    }
+    val transfer = ProjectTransfer(context.cacheDir, ::project) { id, stream ->
+        decode(id, stream, importing = true)
+    }
+
+    private fun recovery(id: String): AtomicFile {
+        require(UUID.fromString(id).toString() == id)
+        return AtomicFile(File(projects, "$id.previous"))
+    }
+    fun recover(id: String) = recovery(id).openRead().use(transfer::importProject)
+    fun releaseImages() = encoded.evictAll()
 
     fun list(): List<ProjectSummary> = projects.listFiles().orEmpty().asSequence()
         .mapNotNull { file ->
@@ -39,15 +60,32 @@ internal class ProjectStore(private val context: Context) {
             if (name.endsWith(EXTENSION)) name.removeSuffix(EXTENSION) else null
         }
         .distinct()
-        .mapNotNull { id -> runCatching { read(id) { header(id, it).summary } }.getOrNull() }
+        .filter { runCatching { UUID.fromString(it).toString() == it }.getOrDefault(false) }
+        .map { id ->
+            val summary = runCatching { read(id) { header(id, it).summary } }.getOrElse {
+                ProjectSummary(id, "Unreadable drawing", project(id).baseFile.lastModified(), 0, 0, damaged = true)
+            }
+            summary.copy(recoverable = recovery(id).baseFile.exists() || File(projects, "$id.previous.bak").exists())
+        }
         .sortedByDescending { it.modified }.toList()
 
-    fun load(id: String): Drawing = read(id) { input ->
+    fun load(id: String): Drawing = project(id).openRead().use { decode(id, it) }
+
+    private fun decode(id: String, raw: InputStream, importing: Boolean = false): Drawing =
+        DataInputStream(BufferedInputStream(GZIPInputStream(raw))).use { input ->
+            readDrawing(id, input, importing)
+        }
+
+    private fun readDrawing(id: String, input: DataInputStream, importing: Boolean): Drawing {
         val (summary, version) = header(id, input)
         val paper = input.readInt()
+        val ids = mutableSetOf<String>()
+        val widths = if (version >= WIDE_STROKES) STROKE_WIDTHS else 1f..200f
+        var remainingPixels = if (importing) minOf(12L * MAX_CANVAS_PIXELS,
+            Runtime.getRuntime().maxMemory() / 8) else Long.MAX_VALUE
         var remainingPoints = MAX_PROJECT_POINTS
         val layers = List(input.readInt().bounded(1, MAX_LAYERS)) {
-            val layerId = input.readUTF().also { UUID.fromString(it) }
+            val layerId = input.readUTF().also { require(UUID.fromString(it).toString() == it && ids.add(it)) }
             val name = input.readUTF()
             val visible = input.readBoolean()
             val opacity = input.readFloat().also { require(it in 0f..1f) }
@@ -60,7 +98,9 @@ internal class ProjectStore(private val context: Context) {
             } else null
             val imageLimit = if (version >= FULL_SIZE_IMAGE_VERSION) MAX_FULL_SIZE_IMAGE_BYTES else MAX_IMAGE_BYTES
             val bytes = input.readInt().bounded(0, imageLimit)
-            val bitmap = if (bytes == 0) null else decodeImage(ByteArray(bytes).also(input::readFully), version)
+            require(bytes == 0 || text == null)
+            val bitmap = if (bytes == 0) null else decodeImage(ByteArray(bytes).also(input::readFully), version, remainingPixels)
+            if (bitmap != null) remainingPixels -= bitmap.width.toLong() * bitmap.height
             val placement = if (version >= 2 && input.readBoolean()) {
                 require(bitmap != null || text != null)
                 readPlacement(input, version)
@@ -70,8 +110,8 @@ internal class ProjectStore(private val context: Context) {
             else LayerBlend.Normal
             val strokes = List(input.readInt().bounded(0, MAX_LAYER_STROKES)) {
                 val tool = Tool.entries[input.readUnsignedByte().bounded(0, Tool.entries.lastIndex)]
-                val brush = Brush(tool, input.readInt(), input.readFloat().also { require(it in 1f..200f) })
-                val count = input.readInt().bounded(1, minOf(100_000, remainingPoints))
+                val brush = Brush(tool, input.readInt(), input.readFloat().also { require(it in widths) })
+                val count = input.readInt().bounded(1, minOf(MAX_STROKE_POINTS, remainingPoints))
                 remainingPoints -= count
                 Stroke(brush, List(count) {
                     Point(input.readFloat().finite(), input.readFloat().finite(),
@@ -81,28 +121,37 @@ internal class ProjectStore(private val context: Context) {
             Layer(layerId, name, visible, opacity, bitmap, strokes, placement, locked, blend, text)
         }
         require(input.read() == -1)
-        Drawing(id, summary.title, summary.modified, summary.width, summary.height, paper, layers)
+        return Drawing(id, summary.title, summary.modified, summary.width, summary.height, paper, layers)
     }
 
-    fun save(drawing: Drawing) {
-        val file = project(drawing.id)
-        val target = file.startWrite()
-        try {
+    fun save(drawing: Drawing, snapshot: Boolean = false) {
+        if (snapshot && project(drawing.id).baseFile.exists()) {
+            recovery(drawing.id).replace { transfer.export(drawing.id, it) }
+        }
+        project(drawing.id).replace { target ->
             val borrowed = object : FilterOutputStream(target) {
                 override fun write(bytes: ByteArray, offset: Int, length: Int) = target.write(bytes, offset, length)
                 override fun close() = flush()
             }
             DataOutputStream(GZIPOutputStream(borrowed)).use { writeDrawing(drawing, it) }
-            file.finishWrite(target)
-        } catch (failure: Throwable) {
-            file.failWrite(target)
-            throw failure
         }
+        thumbnails.remove(drawing.id)
+    }
+
+    private fun encodeImage(id: String, image: Bitmap): ByteArray {
+        val generation = image.generationId
+        encoded.get(id)?.takeIf { it.source.get() === image && it.generation == generation }?.let { return it.bytes }
+        val bytes = ByteArrayOutputStream().apply {
+            check(image.compress(Bitmap.CompressFormat.PNG, 100, this))
+        }.toByteArray()
+        if (bytes.size <= encoded.maxSize()) encoded.put(id, Encoded(WeakReference(image), generation, bytes))
+        return bytes
     }
 
     private fun writeDrawing(drawing: Drawing, output: DataOutputStream) {
         val imagePlacements = drawing.layers.filter { it.image != null }.map { it.placement }
         val version = when {
+            drawing.layers.any { layer -> layer.strokes.any { it.brush.width !in 1f..200f } } -> WIDE_STROKES
             drawing.layers.any { it.text != null } -> TEXT_VERSION
             drawing.layers.any { it.image?.let { image -> maxOf(image.width, image.height) > MAX_IMAGE_SIDE } == true } ->
                 FULL_SIZE_IMAGE_VERSION
@@ -140,9 +189,7 @@ internal class ProjectStore(private val context: Context) {
                     output.writeInt(text.wrapWidth)
                 }
             }
-            val image = layer.image?.let {
-                ByteArrayOutputStream().apply { check(it.compress(Bitmap.CompressFormat.PNG, 100, this)) }.toByteArray()
-            }
+            val image = layer.image?.let { encodeImage(layer.id, it) }
             output.writeInt(image?.size ?: 0)
             image?.let(output::write)
             if (version >= 2) {
@@ -213,12 +260,13 @@ internal class ProjectStore(private val context: Context) {
 
     fun delete(id: String) {
         project(id).delete()
+        thumbnails.remove(id)
+        recovery(id).delete()
         check(!project(id).baseFile.exists()) { "The drawing could not be deleted." }
     }
 
     fun thumbnail(id: String): Bitmap {
-        val renderer = DrawingRenderer()
-        return renderer.bitmap(load(id), 256)
+        return thumbnails.get(id) ?: DrawingRenderer().bitmap(load(id), 256).also { thumbnails.put(id, it) }
     }
 
     fun preview(id: String): Bitmap = DrawingRenderer().bitmap(load(id), 1600)
@@ -340,11 +388,12 @@ internal class ProjectStore(private val context: Context) {
         return ProjectHeader(ProjectSummary(id, title, modified, width, height), version)
     }
 
-    private fun decodeImage(bytes: ByteArray, version: Int): Bitmap {
+    private fun decodeImage(bytes: ByteArray, version: Int, remainingPixels: Long): Bitmap {
         val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, info)
         if (version >= FULL_SIZE_IMAGE_VERSION) require(validCanvasSize(info.outWidth, info.outHeight))
         else require(info.outWidth in 1..MAX_IMAGE_SIDE && info.outHeight in 1..MAX_IMAGE_SIDE)
+        require(info.outWidth.toLong() * info.outHeight <= remainingPixels)
         return requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
     }
 
@@ -364,14 +413,15 @@ internal class ProjectStore(private val context: Context) {
         private const val MAGIC = 0x4c534b31
         private const val FULL_SIZE_IMAGE_VERSION = 5
         private const val TEXT_VERSION = 6
-        private const val FORMAT_VERSION = TEXT_VERSION
+        private const val WIDE_STROKES = 7
+        private const val FORMAT_VERSION = WIDE_STROKES
         private const val EXTENSION = ".lsk"
         private const val MAX_IMAGE_SIDE = 1800
         private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024
         private const val MAX_FULL_SIZE_IMAGE_BYTES = 40 * 1024 * 1024
+        const val MAX_STROKE_POINTS = 100_000
         const val MAX_PROJECT_POINTS = 1_000_000
         const val MAX_LAYER_STROKES = 5000
         const val MAX_CROP_POINTS = 1024
-        val executor = Executors.newSingleThreadExecutor()
     }
 }

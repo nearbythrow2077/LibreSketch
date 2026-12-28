@@ -51,6 +51,26 @@ import kotlin.coroutines.suspendCoroutine
 internal fun LibraryScreen(
     studio: Studio, snackbar: SnackbarHostState, exportPicture: (String) -> Unit, onSettings: () -> Unit,
 ) {
+    var filesOpen by remember { mutableStateOf(false) }
+    var pendingId by rememberSaveable { mutableStateOf<String?>(null) }
+    val write = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val id = pendingId
+        pendingId = null
+        if (id != null && uri != null) studio.writeProject(uri, id)
+    }
+    val exportProject: (ProjectSummary) -> Unit = { project ->
+        pendingId = project.id
+        write.launch(project.title.take(70).replace('/', '_') + ".lsk")
+    }
+    val backup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        uri?.let { studio.writeProject(it, null) }
+    }
+    val read = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { studio.readProjects(it, false) }
+    }
+    val restore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { studio.readProjects(it, true) }
+    }
     var newDrawing by rememberSaveable { mutableStateOf(false) }
     var previewId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -63,7 +83,7 @@ internal fun LibraryScreen(
     }
 
     if (previewIndex >= 0) {
-        GalleryPreview(studio, previewIndex, snackbar, exportPicture, { previewId = null },
+        GalleryPreview(studio, previewIndex, snackbar, exportPicture, exportProject, { previewId = null },
             { studio.open(it.id) }, { renameId = it.id }, { deleteId = it.id })
     } else Scaffold(
         topBar = {
@@ -73,6 +93,21 @@ internal fun LibraryScreen(
                     Text("LibreSketch")
                 }
             }, actions = {
+                Box {
+                    TextButton(enabled = !studio.busy, onClick = { filesOpen = true }) { Text("Files") }
+                    DropdownMenu(filesOpen, { filesOpen = false }) {
+                        DropdownMenuItem(text = { Text("Import project (.lsk)") }, onClick = {
+                            filesOpen = false
+                            read.launch(arrayOf("*/*"))
+                        })
+                        DropdownMenuItem(text = { Text("Back up library (.zip)") }, enabled = studio.projects.isNotEmpty(),
+                            onClick = { filesOpen = false; backup.launch("LibreSketch.zip") })
+                        DropdownMenuItem(text = { Text("Restore as copies (.zip)") }, onClick = {
+                            filesOpen = false
+                            restore.launch(arrayOf("*/*"))
+                        })
+                    }
+                }
                 IconButton(onClick = onSettings) { Icon(painterResource(R.drawable.ic_settings), "Settings") }
             })
         },
@@ -105,7 +140,7 @@ internal fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     items(studio.projects, key = { it.id }) { item ->
-                        ProjectCard(item, studio, { previewId = item.id }, { renameId = item.id },
+                        ProjectCard(item, studio, { exportProject(item) }, { previewId = item.id }, { renameId = item.id },
                             { studio.duplicateProject(item) }, { exportPicture(item.id) }, { deleteId = item.id })
                     }
                 }
@@ -117,7 +152,7 @@ internal fun LibraryScreen(
         newDrawing = false
         studio.create(width, height, color)
     }
-    if (delete != null) ConfirmDialog("Delete drawing?", "“${delete.title}” will be removed from this device.", "Delete",
+    if (delete != null) ConfirmDialog("Delete drawing?", "“${delete.title}” and its recovery copy will be removed from this device.", "Delete",
         { deleteId = null }, { deleteId = null; studio.delete(delete) })
     if (rename != null) NameDialog("Rename drawing", rename.title, { renameId = null }) {
         renameId = null
@@ -192,6 +227,7 @@ private fun GalleryPreview(
     initialIndex: Int,
     snackbar: SnackbarHostState,
     export: (String) -> Unit,
+    exportProject: (ProjectSummary) -> Unit,
     back: () -> Unit,
     edit: (ProjectSummary) -> Unit,
     rename: (ProjectSummary) -> Unit,
@@ -215,7 +251,7 @@ private fun GalleryPreview(
                         IconButton(onClick = { menu = true }) {
                             Icon(painterResource(R.drawable.ic_more), "Drawing actions")
                         }
-                        ProjectActions(menu, { menu = false }, { rename(current) }, { studio.duplicateProject(current) },
+                        ProjectActions(menu, { menu = false }, current, studio, { exportProject(current) }, { rename(current) }, { studio.duplicateProject(current) },
                             { export(current.id) }, { delete(current) })
                     }
                 })
@@ -273,7 +309,7 @@ private fun PreviewArtwork(result: Result<Bitmap>?, title: String, toggleChrome:
 
 @Composable
 private fun ProjectCard(
-    item: ProjectSummary, studio: Studio, open: () -> Unit, rename: () -> Unit, duplicate: () -> Unit,
+    item: ProjectSummary, studio: Studio, exportProject: () -> Unit, open: () -> Unit, rename: () -> Unit, duplicate: () -> Unit,
     export: () -> Unit, delete: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -283,7 +319,8 @@ private fun ProjectCard(
     Card(onClick = open, modifier = Modifier.fillMaxWidth()) {
         Box(Modifier.padding(8.dp).fillMaxWidth().aspectRatio(1.4f).clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
-            preview?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+            if (item.damaged) Text("Unable to open", Modifier.align(Alignment.Center))
+            else preview?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
         }
         Row(Modifier.fillMaxWidth().padding(start = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -295,7 +332,7 @@ private fun ProjectCard(
                 IconButton(onClick = { menu = true }) {
                     Icon(painterResource(R.drawable.ic_more), "More actions for ${item.title}")
                 }
-                ProjectActions(menu, { menu = false }, rename, duplicate, export, delete)
+                ProjectActions(menu, { menu = false }, item, studio, exportProject, rename, duplicate, export, delete)
             }
         }
     }
@@ -303,14 +340,19 @@ private fun ProjectCard(
 
 @Composable
 private fun ProjectActions(
-    expanded: Boolean, close: () -> Unit, rename: () -> Unit, duplicate: () -> Unit,
+    expanded: Boolean, close: () -> Unit, item: ProjectSummary, studio: Studio,
+    exportProject: () -> Unit, rename: () -> Unit, duplicate: () -> Unit,
     export: () -> Unit, delete: () -> Unit,
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = close) {
-        DropdownMenuItem(text = { Text("Rename") }, onClick = { close(); rename() })
-        DropdownMenuItem(text = { Text("Duplicate") }, onClick = { close(); duplicate() })
-        DropdownMenuItem(text = { Text("Export PNG") }, onClick = { close(); export() })
-        DropdownMenuItem(text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+        DropdownMenuItem(text = { Text(if (item.damaged) "Save original file" else "Export project (.lsk)") },
+            enabled = !studio.busy, onClick = { close(); exportProject() })
+        if (item.recoverable) DropdownMenuItem(text = { Text("Recover previous version as copy") },
+            enabled = !studio.busy, onClick = { close(); studio.recover(item.id) })
+        DropdownMenuItem(text = { Text("Rename") }, enabled = !item.damaged && !studio.busy, onClick = { close(); rename() })
+        DropdownMenuItem(text = { Text("Duplicate") }, enabled = !item.damaged && !studio.busy, onClick = { close(); duplicate() })
+        DropdownMenuItem(text = { Text("Export PNG") }, enabled = !item.damaged && !studio.busy, onClick = { close(); export() })
+        DropdownMenuItem(text = { Text("Delete", color = MaterialTheme.colorScheme.error) }, enabled = !studio.busy,
             onClick = { close(); delete() })
     }
 }
